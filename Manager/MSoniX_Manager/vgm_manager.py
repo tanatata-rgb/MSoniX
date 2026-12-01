@@ -1,0 +1,1900 @@
+#!/usr/bin/env python3
+"""MSoniX Manager Rev.6.9a — MGS conversion and USB CDC/LittleFS manager."""
+from collections import deque
+import gzip
+import json
+import os
+from tkinter import simpledialog
+import math
+import pathlib
+import queue
+import re
+import subprocess
+import struct
+import sys
+import tempfile
+import threading
+import time
+import zlib
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+from vgm_send import converter_path, inspect_vgm
+from vgm_fade import fade_vgm
+from mgs_metadata import read_mgs_header
+from gd3_metadata import add_mgs_tag, read_file, display, parse_line, read_tag
+
+VALID = re.compile(r'^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,50}\.(?:vgm|vgz)$', re.I)
+RATE = 44100
+FADE_SECONDS = 10
+INFINITE_CAP = 3600
+
+
+def parse_playinfo(line):
+    m = re.fullmatch(r'PLAYINFO ([01]) (\d+) (\d+) ([0-9a-fA-F]{68})', line)
+    if not m: return None
+    running, ms, loops, data = m.groups()
+    return (time.monotonic(), int(running), int(ms), int(loops),
+            tuple(int(data[i:i+4], 16) for i in range(0, 68, 4)))
+
+
+def parse_active_info(line):
+    # INFOにはOK終端がない。ファイル名は既存の安全な名前だけ採用する。
+    match = re.search(r'\bactive=([^\s]*)', line)
+    name = match.group(1).lstrip('/') if match else ''
+    return name if VALID.fullmatch(name) else None
+
+
+def parse_part_state(line):
+    m = re.fullmatch(r'MUTESTATE ([0-9a-fA-F]{5}) ([0-9a-fA-F]{5}) (\d+)', line)
+    if not m: return None
+    base, effective, solo = int(m[1],16), int(m[2],16), int(m[3])
+    if base > 0x1ffff or effective > 0x1ffff or solo > 17: return None
+    return base, effective, solo
+
+
+class PortSession:
+    """Exactly one reader owns USB CDC input, including during file transfer."""
+    def __init__(self, port, rx_callback):
+        import serial
+        self.port = port
+        # ポートを開く前に自動リセット用の制御線を非アクティブにする。
+        self.serial = serial.Serial(port=None, baudrate=115200, timeout=0.1, write_timeout=3,
+                                    rtscts=False, dsrdtr=False, xonxoff=False)
+        self.serial.dtr = False
+        self.serial.rts = False
+        self.serial.port = port
+        self.serial.open()
+        self.responses = queue.Queue()
+        self.rx_callback = rx_callback
+        self.closing = threading.Event()
+        self.read_error = None
+        self.telemetry = None
+        self.pending_track_tag = None
+        self.list_pending = False
+        self.telemetry_rx = 0
+        self.telemetry_bad = 0
+        self.telemetry_batch = 0
+        self.playinfo_supported = False
+        self.capabilities = {}
+        self.part_state = None
+        self.ready_count = 0
+        self.ready_handled = 0
+        self.binary_remaining = 0
+        self.binary_data = bytearray()
+        self.binary_ready = threading.Event()
+        self.thread = threading.Thread(target=self._read_loop, daemon=True)
+        self.thread.start()
+        # Opening a serial port can take a moment on Windows/USB CDC.
+        time.sleep(0.8)
+
+    def _read_loop(self):
+        pending = bytearray()
+        gd3_pending = None
+        while not self.closing.is_set():
+            try:
+                # readline の1バイトずつの読み取りを避け、OS受信バッファをまとめて読む。
+                raw = self.serial.read(min(65536, max(1, self.serial.in_waiting)))
+            except Exception as exc:
+                if not self.closing.is_set():
+                    self.read_error = str(exc)
+                    self.rx_callback(f'[シリアル切断] {exc}')
+                break
+            if not raw:
+                continue
+            if self.binary_remaining:
+                n = min(len(raw), self.binary_remaining)
+                self.binary_data.extend(raw[:n]); self.binary_remaining -= n
+                raw = raw[n:]
+                if not self.binary_remaining: self.binary_ready.set()
+                if not raw: continue
+            pending.extend(raw)
+            parts = pending.split(b'\n')
+            pending = bytearray(parts.pop())
+            if len(pending) > 65536: pending.clear()
+            latest = None
+            count = 0
+            for raw_line in parts:
+                if raw_line.startswith(b'PLAYINFO '):
+                    self.telemetry_rx += 1
+                    sample = parse_playinfo(raw_line.decode('ascii', 'replace').strip())
+                    if sample is None:
+                        self.telemetry_bad += 1
+                    else:
+                        latest = sample
+                        count += 1
+                    continue
+                line = raw_line.decode('utf-8', 'replace').strip()
+                if not line: continue
+                if line.startswith('MUTESTATE '):
+                    self.part_state = parse_part_state(line)
+                if line.startswith('GD3PLAY '):
+                    gd3_pending = parse_line(line)
+                    self.pending_track_tag = gd3_pending
+                elif line.startswith('ERR'):
+                    gd3_pending = None
+                    self.pending_track_tag = None
+                elif line in ('OK SELECT PLAY','OK PLAY') and gd3_pending:
+                    self.rx_callback('GD3COMMIT '+json.dumps(gd3_pending,ensure_ascii=False))
+                    gd3_pending = None
+                elif line.startswith('OK '): gd3_pending = None
+                if line == 'MSoniX ESP32 ready / Manager / m=toggle meters':
+                    self.ready_count += 1
+                    latest = None
+                    self.telemetry = None
+                if not line.startswith(('BTEVENT ', 'sec=', 'AUDIO ', 'BTDIAG ', 'SCC HQ4', 'Unsupported command:')):
+                    self.responses.put_nowait(line)
+                self.rx_callback(line)
+            # 受信バッチ内でも最新の1件だけ公開。GUIイベントは発行しない。
+            if latest is not None:
+                self.telemetry_batch += count - 1
+                self.telemetry = latest
+
+    def discard_responses(self):
+        while True:
+            try:
+                self.responses.get_nowait()
+            except queue.Empty:
+                return
+
+    def next_response(self, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.read_error:
+                raise RuntimeError(f'シリアル受信エラー: {self.read_error}')
+            try:
+                return self.responses.get(timeout=min(0.2, max(0.001, deadline-time.monotonic())))
+            except queue.Empty:
+                pass
+        raise TimeoutError('本体からの応答待ちがタイムアウトしました')
+
+    def close(self):
+        self.closing.set()
+        try:
+            self.serial.close()
+        finally:
+            self.thread.join(timeout=1.0)
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title('MSoniX Manager Rev.6.9a')
+        root.geometry('1080x740')
+        root.minsize(860, 650)
+        self.events = queue.Queue()
+        self.rx_logs = deque(maxlen=256)
+        self.rx_log_lock = threading.Lock()
+        self.rx_log_dropped = 0
+        self.debug_time = None
+        self.meter_samples = 0
+        self.meter_age_ms = 0
+        self.busy = False
+        self.session = None
+        self.monitor_event = threading.Event()
+        self.upload_confirmation = threading.Event()
+        self.upload_approved = False
+        self.port = tk.StringVar()
+        self.seconds = tk.StringVar(value='120')
+        self.loops = tk.StringVar(value='2')
+        self.fade = tk.BooleanVar(value=True)
+        self.monitor = tk.BooleanVar(value=False)
+        self.settings = pathlib.Path(os.getenv('APPDATA', str(pathlib.Path.home()))) / 'MSoniX' / 'manager.json'
+        try: self.config = json.loads(self.settings.read_text(encoding='utf-8'))
+        except (OSError, ValueError): self.config = {}
+        self.converter = tk.StringVar(value=self.config.get('converter', ''))
+        self.metadata = self.config.get('tracks', {})
+        self.active = None
+        self.remote_tags = {}
+        self.temporary = None
+        self.temp_title = ''
+        self.temp_source = None
+        self.bt_names = dict(self.config.get("bt_names", {}))
+        self.bt_window = None
+        self.bt_dirty = threading.Event()
+        self.bt_next_poll = 0.0
+        self.bt_label = tk.StringVar()
+        self.device = tk.StringVar(value="機種: 未確認")
+        self.elapsed = 0.0
+        self.last_elapsed = None
+        self.repeats = 0
+        self.play_label = tk.StringVar(value='未再生')
+        self.raw_command = tk.StringVar()
+        self.raw_history = deque(maxlen=100)
+        self.raw_history_index = 0
+        self.raw_draft = ""
+        self.source = None
+        self.source_name = tk.StringVar(value='（未選択）')
+
+        bar = ttk.Frame(root, padding=(8, 5)); bar.pack(fill='x')
+        settings_button = ttk.Menubutton(bar, text='設定')
+        settings_menu = tk.Menu(settings_button, tearoff=False)
+        self.settings_menu = settings_menu
+        settings_menu.add_command(label='Bluetooth機器管理…', command=self.open_bt, state='disabled')
+        settings_menu.add_command(label='変換ツールの設定…', command=self.choose_converter)
+        settings_menu.add_command(label='通信診断', command=self.communication_diag)
+        settings_button.configure(menu=settings_menu)
+        settings_button.pack(side='right', padx=(4,0))
+        self.ports = ttk.Combobox(bar, textvariable=self.port, width=10, state='readonly', postcommand=self.scan)
+        self.ports.pack(side='left', padx=6)
+        self.ports.bind('<<ComboboxSelected>>', self.port_changed)
+        ttk.Button(bar, text='接続確認 / 更新', command=lambda: self.run(self.list_remote)).pack(side='left', padx=8)
+        ttk.Label(bar, textvariable=self.device).pack(side='left', padx=8)
+        self.status = tk.StringVar(value='未接続')
+        ttk.Label(bar, textvariable=self.status).pack(side='left', padx=4)
+        self.bt_badge = ttk.Label(bar, textvariable=self.bt_label)
+        self.bt_badge.bind('<Button-1>', lambda e: self.open_bt())
+
+        # 左右ペイン：PCの楽曲フォルダと本体のファイル一覧。
+        panes = ttk.Panedwindow(root, orient='horizontal')
+        panes.pack(fill='both', expand=True, padx=8, pady=2)
+        local = ttk.Frame(panes, padding=4); panes.add(local, weight=1)
+        remote = ttk.Frame(panes, padding=4); panes.add(remote, weight=1)
+        self.folder = tk.StringVar(value=self.config.get('folder', str(pathlib.Path.home())))
+        self.local_count = tk.StringVar()
+        self.remote_count = tk.StringVar(value='0 曲')
+        self.capacity = tk.StringVar(value='容量: 未取得')
+        # 上段の情報と一覧の位置を左右で揃える。
+        row = ttk.Frame(local); row.pack(fill='x')
+        ttk.Label(row, text='PC 楽曲フォルダ').pack(side='left')
+        ttk.Button(row, text='参照', width=5, command=self.choose_folder).pack(side='right')
+        
+        entry = ttk.Entry(row, textvariable=self.folder, width=8); entry.pack(side='left', fill='x', expand=True, padx=3)
+        entry.bind('<Return>', lambda e: self.refresh_local())
+        rrow = ttk.Frame(remote); rrow.pack(fill='x')
+        ttk.Label(rrow, text='MSoniX 内蔵ストレージ').pack(side='left')
+        self.storage_bar = ttk.Progressbar(rrow, maximum=100, length=60); self.storage_bar.pack(side='left', fill='x', expand=True, padx=4)
+        lf = ttk.Frame(local); lf.pack(fill='x')
+        rf = ttk.Frame(remote); rf.pack(fill='x')
+        ttk.Button(lf, text='一覧更新', width=8, command=self.refresh_local).pack(side='left')
+        ttk.Button(lf, text='↑ 上へ', command=self.parent_folder).pack(side='left', padx=3)
+        ttk.Button(rf, text='一覧更新', width=8, command=lambda: self.run(self.list_remote)).pack(side='left')
+        ttk.Label(lf, textvariable=self.local_count).pack(side='right')
+        ttk.Label(rf, textvariable=self.remote_count).pack(side='right', padx=4)
+        ttk.Label(rf, textvariable=self.capacity).pack(side='right')
+        for left, right in ((row,rrow),(lf,rf)):
+            root.update_idletasks()
+            h=max(left.winfo_reqheight(),right.winfo_reqheight())
+            for f in (left,right): f.configure(height=h); f.pack_propagate(False)
+        for frame, attr, headers in ((local,'local_tree',(row,lf)),(remote,'tree',(rrow,rf))):
+            box=ttk.Frame(frame); box.pack(fill='both', expand=True)
+            tree=ttk.Treeview(box, columns=('title','size'), show='tree headings', selectmode='extended' if attr == 'tree' else 'browse')
+            tree.heading('#0', text='ファイル名', anchor='w'); tree.heading('size', text='サイズ (bytes)')
+            tree.column('#0', width=170, minwidth=70); tree.column('size', width=95, minwidth=65, anchor='e', stretch=False)
+            tree.heading('title', text='タイトル', anchor='w')
+            tree.column('title', width=240, minwidth=80, anchor='w')
+            sb=ttk.Scrollbar(box, orient='vertical', command=tree.yview); sb.pack(side='right', fill='y')
+            tree.pack(side='left', fill='both', expand=True); tree.configure(yscrollcommand=sb.set)
+            setattr(self, attr, tree)
+            # 上部の右端はスクロールバーを除いた一覧枠に揃える。
+            def align_headers(event=None, sb=sb, headers=headers):
+                width = sb.winfo_width() if sb.winfo_ismapped() else sb.winfo_reqwidth()
+                for header in headers: header.pack_configure(padx=(0,width))
+            sb.bind('<Configure>', align_headers)
+            align_headers()
+        self.local_tree.bind('<<TreeviewSelect>>', self.local_selected)
+        self.local_tree.bind('<Double-1>', self.local_open)
+        self.tree.bind('<Double-1>', self.play_double_click)
+        self.tree.bind('<<TreeviewSelect>>', self.remote_selected)
+        self.local_tree.bind('<FocusIn>', lambda e: self.clear_other(self.tree))
+        self.tree.bind('<FocusIn>', lambda e: self.clear_other(self.local_tree))
+        # 選択したMGSのコメント全文をスクロール可能な欄に表示する。
+        detail = ttk.LabelFrame(local, text='楽曲情報'); detail.pack(fill='x')
+        self.mgs_detail = tk.Text(detail, height=3, width=1, wrap='word', state='disabled')
+        ds = ttk.Scrollbar(detail, orient='vertical', command=self.mgs_detail.yview)
+        ds.pack(side='right', fill='y'); self.mgs_detail.pack(side='left', fill='x', expand=True)
+        self.mgs_detail.configure(yscrollcommand=ds.set)
+        # 左右の一覧高さを維持するため同じ高さの余白を確保する。
+        root.update_idletasks()
+        rd = ttk.LabelFrame(remote, text='楽曲情報'); rd.pack(fill='x')
+        self.remote_detail = tk.Text(rd, height=3, width=1, wrap='word', state='disabled')
+        rs = ttk.Scrollbar(rd, orient='vertical', command=self.remote_detail.yview)
+        rs.pack(side='right', fill='y'); self.remote_detail.pack(side='left', fill='x', expand=True)
+        self.remote_detail.configure(yscrollcommand=rs.set)
+        lc=ttk.Frame(local); lc.pack(fill='x')
+        rc=ttk.Frame(remote); rc.pack(fill='x')
+        ttk.Button(lc, text='転送', width=5, command=self.start_upload).pack(side='left')
+        ttk.Button(lc, text='解析', width=5, command=self.start_analysis).pack(side='left', padx=2)
+        ttk.Button(rc, text='削除', width=7, command=self.delete_selected).pack(side='left')
+        self.download_button = ttk.Button(rc, text='←PCに転送', command=self.start_download, state='disabled')
+        self.download_button.pack(side='left', padx=4)
+        self.seconds_entry=ttk.Entry(lc, textvariable=self.seconds, width=4); self.seconds_entry.pack(side='left', padx=(4,0))
+        ttk.Label(lc, text='秒').pack(side='left')
+        ttk.Label(lc, text='Loop').pack(side='left', padx=(3,0))
+        ttk.Spinbox(lc, textvariable=self.loops, values=('∞',)+tuple(map(str,range(1,100))), width=3, wrap=False).pack(side='left')
+        self.fade_check=ttk.Checkbutton(lc, text='F/O 10s', variable=self.fade); self.fade_check.pack(side='left')
+        self.loops.trace_add('write', self.update_loop_options); self.update_loop_options()
+        # 17chピークメーター。描画と減衰はPC側で行う。
+        self.meter = tk.Canvas(root, height=100, bg='#151c24', highlightthickness=0)
+        self.meter.pack(fill='x', padx=8, pady=3)
+        self.meter.bind("<Button-1>", self.part_click)
+        self.meter.bind("<Button-3>", self.part_click)
+        self.meter_values = [0.0]*17
+        self.meter_peaks = [0.0]*17
+        self.meter_hold = [0.0]*17
+        self.last_sample = None
+        self.meter_session = None
+        root.after(50, self.draw_meter)
+
+        timing = ttk.Frame(root, padding=(10, 0, 10, 4)); timing.pack(fill='x')
+        ttk.Label(timing, textvariable=self.play_label).pack(anchor='w')
+        ttk.Button(timing, text='■ 停止', command=lambda: self.run(self.simple, 'STOP')).pack(side='right')
+        self.progress = ttk.Progressbar(timing, maximum=100); self.progress.pack(side='left', fill='x', expand=True)
+        cmdrow = ttk.Frame(root, padding=(10, 0, 10, 4)); cmdrow.pack(fill='x')
+        ttk.Checkbutton(cmdrow, text='シリアルモニター', variable=self.monitor, command=self.toggle_monitor).pack(side='left', padx=8)
+        controls = ttk.Frame(cmdrow); controls.pack(side='left',fill='x',expand=True)
+        entry = ttk.Entry(controls, textvariable=self.raw_command, width=24); entry.pack(side='left',fill='x',expand=True)
+        self.raw_entry = entry
+        entry.bind('<Return>', lambda e: self.send_raw())
+        entry.bind('<Up>', lambda e: self.move_raw_history(-1))
+        entry.bind('<Down>', lambda e: self.move_raw_history(1))
+        ttk.Button(controls, text='送信', command=self.send_raw).pack(side='left')
+        self.debug = tk.BooleanVar(value=False)
+        self.debug_check = ttk.Checkbutton(controls, text='DEBUG', variable=self.debug, command=self.toggle_debug)
+        self.debug_check.state(['alternate']); self.debug_check.pack(side='left', padx=(5,0))
+        logs = ttk.Frame(root, padding=(10, 0, 10, 10)); logs.pack(fill='both')
+        self.logbox = tk.Text(logs, height=8, state='disabled', wrap='none')
+        self.logbox.pack(side='left', fill='both', expand=True)
+        logscroll = ttk.Scrollbar(logs, orient='vertical', command=self.logbox.yview)
+        logscroll.pack(side='right', fill='y')
+        self.logbox.configure(yscrollcommand=logscroll.set)
+        self.refresh_local()
+        self.scan()
+        # 初期表示は左右同幅。以後はサッシュで調整可能。
+        root.update_idletasks()
+        panes.sashpos(0, panes.winfo_width() // 2)
+        self.root.protocol('WM_DELETE_WINDOW', self.close)
+        root.after(80, self.drain)
+        root.after(2000, self.poll_temp)
+        root.after(500, self.poll_bt)
+        root.after(1000, self.poll_state)
+
+    @staticmethod
+    def is_temp(name):
+        return name.lower() == 'temp.vgm' or bool(re.fullmatch(r'MSX_TMP_[0-9a-f]{16}\.vgz', name, re.I))
+
+    def mark_local(self):
+        for key, (path, directory) in getattr(self, 'local_paths', {}).items():
+            mark = self.temporary and self.active == self.temporary[1] and path == self.temp_source
+            self.local_tree.item(key, text=('▶ ' if mark else '[DIR] ' if directory else '') + path.name)
+
+    def apply_caps(self, fields):
+        bt = fields.get('btmanage') == '1' or self.has_btname(fields)
+        self.settings_menu.entryconfigure(0, state='normal' if bt else 'disabled')
+        self.download_button.configure(state='normal' if fields.get('getack') == '1024' else 'disabled')
+        if bt:
+            self.bt_label.set('BT: 確認中'); self.bt_badge.pack(side='left', padx=5)
+        else: self.bt_badge.pack_forget()
+
+    @staticmethod
+    def has_btname(fields):
+        # 07B以降は機能フラグ、07Aのみ旧版判定を使用する。
+        return fields.get('model') == 'ESP32' and (fields.get('btname') == '1' or fields.get('fw') == 'BT-Lite07A')
+
+    @staticmethod
+    def validate_btname(name):
+        name = name.strip()
+        if not name or len(name.encode('utf-8')) > 96 or any(ord(c) < 32 or ord(c) == 127 for c in name):
+            raise ValueError('機器名は1～96バイト、制御文字なしで指定してください。')
+        return name
+
+    def read_btname(self, ser):
+        lines = self.command(ser, 'BTNAME?', 'OK BTNAME')
+        name = next((x[7:] for x in lines if x.startswith('BTNAME ')), '')
+        if not name: raise RuntimeError('BTNAME: 機器名応答なし')
+        self.events.put(('btname', (ser, name)))
+        return name
+
+    def remember_btname(self, name):
+        # 本体から確認できた設定名をPC履歴に保存する。
+        history = self.config.setdefault('btname_history', [])
+        if name not in history:
+            history.insert(0, name)
+            try: self.save_config()
+            except OSError as exc: self.log(f'履歴保存失敗: {exc}')
+        choice = getattr(self, 'btname_choice', None)
+        if choice is not None and choice.winfo_exists():
+            choice.configure(values=history)
+
+    def open_btname(self):
+        if self.bt_window and self.bt_window.winfo_exists(): self.bt_window.lift(); return
+        w = self.bt_window = tk.Toplevel(self.root)
+        w.title('Bluetooth起動時接続先'); w.geometry('580x210')
+        ttk.Label(w, textvariable=self.bt_label).pack(anchor='w', padx=10, pady=8)
+        ttk.Label(w, text='機器名（Bluetooth機器の名前と完全一致）').pack(anchor='w', padx=10)
+        self.btname_choice = ttk.Combobox(w, values=self.config.get('btname_history', []))
+        self.btname_choice.pack(fill='x', padx=10, pady=8)
+        self.btname_choice.set(self.bt_label.get()[6:] if self.bt_label.get().startswith('BT設定: ') else '')
+        ttk.Label(w, text='設定変更後、本体を再起動します。接続状態は本体で確認してください。', wraplength=440).pack(anchor='w', padx=10)
+        row = ttk.Frame(w); row.pack(fill='x', padx=10, pady=10)
+        ttk.Button(row, text='設定・再起動', command=self.start_btname).pack(side='left')
+        ttk.Button(row, text='履歴削除', command=self.remove_btname).pack(side='left')
+        ttk.Button(row, text='閉じる', command=w.destroy).pack(side='right')
+        self.btname_choice.bind('<Return>', lambda e: self.start_btname())
+        if self.session.capabilities.get('btsetup') == '1':
+            ttk.Button(row, text='機器検索・登録', command=self.open_btsetup).pack(side='left')
+
+    def open_btsetup(self):
+        if self.busy: return
+        if self.bt_window and self.bt_window.winfo_exists(): self.bt_window.destroy()
+        w = self.bt_window = tk.Toplevel(self.root)
+        w.title('Bluetooth機器検索・登録'); w.geometry('620x390')
+        w.transient(self.root); w.grab_set()
+        self.setup_note = tk.StringVar(value='設定モードへ移行中…')
+        ttk.Label(w, textvariable=self.setup_note, wraplength=590).pack(anchor='w', padx=10, pady=8)
+        self.setup_tree = ttk.Treeview(w, columns=('rssi','mac','saved'), show='tree headings', selectmode='browse')
+        for col, title, width in [('#0','機器名',210),('rssi','RSSI',65),('mac','MAC',150),('saved','登録',65)]:
+            self.setup_tree.heading(col,text=title); self.setup_tree.column(col,width=width)
+        self.setup_tree.pack(fill='both',expand=True,padx=10,pady=8)
+        row=ttk.Frame(w); row.pack(fill='x',padx=10,pady=8)
+        self.setup_cancel=threading.Event()
+        ttk.Button(row,text='検索',command=lambda:self.run(self.setup_scan)).pack(side='left')
+        ttk.Button(row,text='検索停止',command=self.setup_cancel.set).pack(side='left')
+        ttk.Button(row,text='登録',command=lambda:self.setup_pick('BTSAVE')).pack(side='left')
+        ttk.Button(row,text='登録削除',command=lambda:self.setup_pick('BTREMOVE')).pack(side='left')
+        ttk.Button(row,text='選択・再起動',command=lambda:self.setup_pick('BTSELECT')).pack(side='left')
+        ttk.Button(row,text='終了・復帰',command=lambda:self.run(self.setup_exit)).pack(side='right')
+        w.protocol('WM_DELETE_WINDOW',lambda:self.run(self.setup_exit))
+        self.run(self.setup_enter)
+
+    def setup_pick(self, cmd):
+        if self.busy: return
+        sel=self.setup_tree.selection()
+        if not sel: return
+        if cmd != 'BTREMOVE' and self.setup_tree.item(sel[0],'text') == '-': return
+        self.run(self.setup_action,cmd,sel[0])
+
+    def setup_reconnect(self, port, ser, mode):
+        ser.close(); self.session=None
+        time.sleep(3)
+        end=time.monotonic()+45
+        while time.monotonic()<end:
+            try:
+                ser=self.get_session(port)
+                if ser.capabilities.get('mode') == mode: return ser
+            except Exception as exc: self.log(f'再接続待ち: {exc}')
+            if self.session: self.session.close(); self.session=None
+            time.sleep(1)
+        raise RuntimeError('モード復帰確認に失敗。必要なら本体を電源再投入してください。')
+
+    def setup_enter(self, port):
+        ser=self.get_session(port)
+        if ser.capabilities.get('mode') != 'BTSETUP':
+            if ser.capabilities.get('btsetup') != '1': raise RuntimeError('設定モード非対応')
+            self.command(ser,'STOP','OK STOP'); self.events.put(('active',None))
+            self.cleanup_temp(port,ser)
+            self.command(ser,'PLAYINFO OFF','OK PLAYINFO OFF')
+            try: self.command(ser,'BTSETUP','OK BTSETUP REBOOT')
+            except Exception:
+                self.restore_btname_session(ser); raise
+            ser=self.setup_reconnect(port,ser,'BTSETUP')
+        self.setup_refresh(ser)
+
+    def setup_session(self, port):
+        ser=self.get_session(port)
+        if ser.capabilities.get('mode') != 'BTSETUP': raise RuntimeError('設定モードではありません')
+        return ser
+
+    def setup_refresh(self, ser):
+        rows={}
+        for line in self.command(ser,'BTLIST','OK BTLIST'):
+            if line.startswith('BTDEV '):
+                parts=line.split(maxsplit=3)
+                if len(parts)==4: rows[parts[1]]=[parts[3],parts[2],False]
+        for line in self.command(ser,'BTHISTORY','OK BTHISTORY'):
+            if line.startswith('BTHIST '):
+                parts=line.split(maxsplit=2)
+                if len(parts)==3:
+                    row=rows.setdefault(parts[1],[parts[2],'-',False]); row[2]=True
+                    if row[0]=='-': row[0]=parts[2]
+        self.events.put(('setup_rows',rows))
+        self.events.put(('setup_note','検索・登録・選択が可能です（音声対応は未判定）。'))
+
+    def setup_scan(self, port):
+        ser=self.setup_session(port); self.setup_cancel.clear()
+        self.command(ser,'BTSCAN','OK BTSCAN')
+        self.events.put(('setup_note','検索中…'))
+        end=time.monotonic()+35; stopped=False
+        while time.monotonic()<end:
+            if self.setup_cancel.is_set() and not stopped:
+                self.command(ser,'BTSCANSTOP','OK BTSCANSTOP'); stopped=True
+            lines=self.command(ser,'BTSTATUS','OK BTSTATUS')
+            fields=dict(re.findall(r'(\w+)=([^\s]+)',' '.join(lines)))
+            if fields.get('radio')=='0': raise RuntimeError('Bluetooth初期化失敗')
+            if fields.get('scanning')=='0' and fields.get('stopping')=='0':
+                self.setup_refresh(ser); return
+            time.sleep(.5)
+        raise RuntimeError('検索停止待ちタイムアウト。終了・復帰を実行してください。')
+
+    def setup_action(self, port, cmd, mac):
+        ser=self.setup_session(port)
+        self.command(ser,cmd+' '+mac,'OK '+cmd)
+        if cmd=='BTSELECT':
+            self.read_btname(ser)
+            self.setup_exit(port)
+        else: self.setup_refresh(ser)
+
+    def setup_exit(self, port):
+        ser=self.get_session(port)
+        if ser.capabilities.get('mode')=='BTSETUP':
+            self.command(ser,'BTEXIT','OK BTEXIT REBOOT')
+            ser=self.setup_reconnect(port,ser,'PLAYER')
+        if ser.capabilities.get('mode')!='PLAYER': raise RuntimeError('PLAYER復帰未確認')
+        name=self.read_btname(ser); self.restore_btname_session(ser); self.list_remote(port)
+        self.events.put(('btname_saved',(ser,name)))
+        self.events.put(('status','接続: '+port))
+
+    def remove_btname(self):
+        if self.busy: return
+        name = self.btname_choice.get()
+        if name not in self.config.get('btname_history', []): return
+        if not messagebox.askyesno('履歴削除', 'PC側の履歴から削除しますか？ 本体設定は変わりません。', parent=self.bt_window): return
+        self.config['btname_history'].remove(name)
+        self.save_config()
+        self.btname_choice.configure(values=self.config['btname_history'])
+        self.btname_choice.set('')
+
+    def start_btname(self):
+        if self.busy: return
+        try: name = self.validate_btname(self.btname_choice.get())
+        except ValueError as exc:
+            messagebox.showerror('機器名', str(exc), parent=self.bt_window); return
+        if not messagebox.askyesno('設定変更', '再生を停止して本体を再起動しますか？', parent=self.bt_window): return
+        self.run(self.set_btname, name)
+
+    def set_btname(self, port, name):
+        ser = self.get_session(port)
+        if not self.has_btname(ser.capabilities): raise RuntimeError('BTNAME非対応機種')
+        self.command(ser, 'STOP', 'OK STOP')
+        self.events.put(('active', None))
+        self.cleanup_temp(port, ser)
+        self.command(ser, 'PLAYINFO OFF', 'OK PLAYINFO OFF')
+        try:
+            self.command(ser, 'BTNAME ' + name, 'OK BTNAME REBOOT')
+        except Exception:
+            # 保存失敗時も通常の再生情報通知に戻す。
+            try: self.command(ser, 'PLAYINFO ON 200', 'OK PLAYINFO ON')
+            except Exception: pass
+            raise
+        ser.close(); self.session = None
+        self.events.put(('status', '本体再起動中…'))
+        time.sleep(3)
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            try:
+                ser = self.get_session(port)
+                if self.has_btname(ser.capabilities) and self.read_btname(ser) == name:
+                    self.restore_btname_session(ser)
+                    self.list_remote(port)
+                    self.events.put(('btname_saved', (ser, name)))
+                    return
+            except Exception as exc: self.log(f'再接続待ち: {exc}')
+            if self.session: self.session.close(); self.session = None
+            time.sleep(1)
+        raise RuntimeError('再起動後の設定確認に失敗しました。再接続して確認してください。')
+
+    def restore_btname_session(self, ser):
+        # 再起動で消える通知設定を明示的に復旧する。
+        generation = ser.ready_count
+        self.command(ser, 'PLAYINFO ON 200', 'OK PLAYINFO ON')
+        ser.playinfo_supported = True
+        ser.ready_handled = generation
+
+    def recover_btname_boot(self, port, ser):
+        if self.session is not ser: return
+        generation = ser.ready_count
+        self.events.put(('active', None))
+        self.events.put(('debug', None))
+        self.debug_time = None
+        ser.telemetry = None
+        try:
+            info = self.command(ser, 'STATUS', 'OK STATUS')
+            fields = dict(re.findall(r'(\w+)=([^\s]+)', ' '.join(info)))
+            if not self.has_btname(fields) or fields.get('playinfo') != '1':
+                raise RuntimeError('再起動後の機種・機能確認に失敗')
+            ser.capabilities = fields
+            self.read_btname(ser)
+            self.restore_btname_session(ser)
+            self.list_remote(port)
+        finally:
+            # 失敗時に無限再試行しない。次の起動通知は別途処理する。
+            ser.ready_handled = generation
+
+    def bt_status(self, ser):
+        lines = self.command(ser, 'BTSTATUS', 'OK BTSTATUS')
+        fields = dict(re.findall(r'(\w+)=([^\s]+)', next((line for line in lines if line.startswith('BTSTATUS ')), '')))
+        if 'state' not in fields: raise RuntimeError('BTSTATUS: 状態応答なし')
+        self.events.put(('bt', (ser, fields)))
+        return fields
+
+    def poll_bt(self):
+        # 通信の所有権は既存の run と共用。転送・選曲中には割り込まない。
+        ser = self.session
+        if (not self.busy and ser and not ser.read_error and ser.port == self.port.get()
+                and ser.capabilities.get('btmanage') == '1'
+                and (self.bt_dirty.is_set() or time.monotonic() >= self.bt_next_poll)):
+            self.bt_dirty.clear()
+            self.bt_next_poll = time.monotonic() + 5
+            self.run(self.bt_poll_job, ser, quiet=True)
+        self.root.after(500, self.poll_bt)
+
+    def bt_poll_job(self, port, ser):
+        if self.session is not ser: return
+        try: self.bt_status(ser)
+        except Exception as exc: self.log(f'BT状態確認: {exc}')
+
+    def show_bt(self, fields):
+        mac = fields.get('mac','-')
+        label = self.bt_names.get(mac.upper(), mac) if fields.get('state') == '2' else ('検索中…' if fields.get('scanning') == '1' else '接続処理中…' if fields.get('pending') == '1' or fields.get('state') == '1' else '未接続')
+        self.bt_label.set('BT: ' + label)
+        if self.bt_window and self.bt_window.winfo_exists():
+            self.bt_current.set('現在: '+label+'   記憶: '+self.bt_names.get(fields.get('saved_mac','-').upper(),fields.get('saved_mac','-')))
+
+    def open_bt(self):
+        if not self.session: return
+        if self.session.capabilities.get('mode') == 'BTSETUP' or self.session.capabilities.get('btsetup') == '1': self.open_btsetup(); return
+        if self.has_btname(self.session.capabilities): self.open_btname(); return
+        if self.session.capabilities.get('btmanage') != '1': return
+        if self.bt_window and self.bt_window.winfo_exists(): self.bt_window.lift(); return
+        w = self.bt_window = tk.Toplevel(self.root); w.title('Bluetooth機器管理'); w.geometry('470x340')
+        self.bt_current = tk.StringVar(value=self.bt_label.get())
+        ttk.Label(w,textvariable=self.bt_current).pack(anchor='w',padx=10,pady=8)
+        row=ttk.Frame(w); row.pack(fill='x',padx=10)
+        ttk.Button(row,text='検索',command=lambda:self.run(self.bt_scan)).pack(side='left')
+        ttk.Button(row,text='切断',command=lambda:self.run(self.bt_action,'BTDISCONNECT')).pack(side='left')
+        ttk.Button(row,text='状態更新',command=lambda:self.run(self.bt_action,'BTSTATUS')).pack(side='left')
+        self.bt_tree=ttk.Treeview(w,columns=('rssi',),show='tree headings',selectmode='browse'); self.bt_tree.heading('#0',text='機器名'); self.bt_tree.heading('rssi',text='電波強度'); self.bt_tree.column('rssi',width=90); self.bt_tree.pack(fill='both',expand=True,padx=10,pady=8)
+        self.bt_remember=tk.BooleanVar(value=True)
+        ttk.Checkbutton(w,text='起動時の接続先にする',variable=self.bt_remember).pack(anchor='w',padx=10)
+        row=ttk.Frame(w); row.pack(fill='x',padx=10,pady=8)
+        ttk.Button(row,text='接続',command=self.bt_connect_selected).pack(side='left')
+        ttk.Button(row,text='登録削除',command=lambda:self.bt_remove_selected()).pack(side='left')
+        ttk.Button(row,text='閉じる',command=w.destroy).pack(side='right')
+        self.bt_tree.bind('<Double-1>',lambda e:self.bt_connect_selected() if self.bt_tree.identify_row(e.y) else None)
+        self.run(self.bt_refresh)
+
+    def bt_refresh(self, port):
+        ser=self.get_session(port); self.bt_history(ser); self.bt_status(ser)
+
+    def bt_history(self, ser, devices=()):
+        rows={m.upper():(m,r,n) for m,r,n in devices}
+        if ser.capabilities.get('bthistory')=='1':
+            for line in self.command(ser,'BTHISTORY','OK BTHISTORY'):
+                if line.startswith('BTHIST '):
+                    parts=line.split(maxsplit=2); m=parts[1]; n=parts[2] if len(parts)>2 else m
+                    rows.setdefault(m.upper(),(m,'登録済み',n))
+                    if m.upper() in rows and rows[m.upper()][1] != '登録済み':
+                        a,r,b=rows[m.upper()]; rows[m.upper()]=(a,r,b)
+        self.events.put(('btlist',list(rows.values())))
+
+    def bt_remove_selected(self):
+        if self.busy or not self.session: return
+        if self.session.capabilities.get('bthistory')!='1':
+            self.run(self.bt_action,'BTFORGET'); return
+        sel=self.bt_tree.selection()
+        if sel and messagebox.askyesno('登録削除','選択した機器の登録を削除しますか？',parent=self.bt_window):
+            self.run(self.bt_remove,sel[0])
+
+    def bt_remove(self,port,mac):
+        ser=self.get_session(port); self.command(ser,'BTREMOVE '+mac,'OK BTREMOVE'); self.events.put(('active',None)); self.bt_history(ser); self.bt_status(ser)
+
+    def show_bt_list(self, devices):
+        for mac,rssi,name in devices: self.bt_names[mac.upper()] = name if name != mac else self.bt_names.get(mac.upper(),name)
+        self.config['bt_names']=self.bt_names
+        try: self.save_config()
+        except OSError: pass
+        if self.bt_window and self.bt_window.winfo_exists():
+            self.bt_tree.delete(*self.bt_tree.get_children())
+            for mac,rssi,name in devices: self.bt_tree.insert('', 'end', iid=mac,text=self.bt_names.get(mac.upper(),name),values=(rssi+' dBm' if rssi.lstrip('-').isdigit() else rssi,))
+
+    def bt_wait(self, ser, predicate, timeout=25):
+        end=time.monotonic()+timeout
+        while time.monotonic()<end:
+            fields=self.bt_status(ser)
+            if predicate(fields): return fields
+            time.sleep(.5)
+        raise RuntimeError('Bluetooth状態待ちタイムアウト')
+
+    @staticmethod
+    def bt_idle(f):
+        return all(f.get(k,'0')=='0' for k in ('scanning','stopping','pending'))
+
+    def bt_action(self, port, cmd):
+        ser=self.get_session(port)
+        if cmd!='BTSTATUS':
+            self.command(ser,cmd,'OK '+cmd); self.events.put(('active',None)); self.cleanup_temp(port,ser)
+        if cmd=='BTDISCONNECT': self.bt_wait(ser,lambda f:f.get('state')=='0' and self.bt_idle(f))
+        else: self.bt_status(ser)
+
+    def bt_scan(self, port):
+        ser=self.get_session(port)
+        self.command(ser,'BTDISCONNECT','OK BTDISCONNECT'); self.events.put(('active',None)); self.cleanup_temp(port,ser)
+        self.bt_wait(ser,lambda f:f.get('state')=='0' and self.bt_idle(f))
+        self.command(ser,'BTSCAN','OK BTSCAN')
+        self.bt_wait(ser,self.bt_idle,30)
+        lines=self.command(ser,'BTLIST','OK BTLIST')
+        devices=[]
+        for line in lines:
+            if line.startswith('BTDEV '):
+                parts=line.split(maxsplit=3)
+                if len(parts)>=3: devices.append((parts[1],parts[2],parts[3] if len(parts)>3 else parts[1]))
+        self.bt_history(ser,devices)
+
+    def bt_connect_selected(self):
+        sel=self.bt_tree.selection()
+        if sel and not self.busy:
+            self.bt_label.set('BT: 接続処理中…')
+            self.bt_current.set('接続処理中…')
+            self.run(self.bt_connect,sel[0],self.bt_remember.get())
+
+    def bt_connect(self,port,mac,remember):
+        ser=self.get_session(port); f=self.bt_status(ser)
+        if f.get('state')!='0':
+            self.command(ser,'BTDISCONNECT','OK BTDISCONNECT'); self.bt_wait(ser,lambda f:f.get('state')=='0' and self.bt_idle(f))
+        self.command(ser,'BTCONNECT '+mac,'OK BTCONNECT'); self.events.put(('active',None)); self.cleanup_temp(port,ser)
+        self.bt_wait(ser,lambda f:f.get('state')=='2' and f.get('mac','').upper()==mac.upper(),60)
+        if remember: self.command(ser,'BTSAVE','OK BTSAVE')
+        fields = self.bt_status(ser)
+        if fields.get('state') == '2' and fields.get('mac','').upper() == mac.upper():
+            self.events.put(('bt_connected', (ser, mac)))
+        else:
+            raise RuntimeError('Bluetooth接続状態が変化しました')
+
+    def start_download(self):
+        if self.busy or not self.session or self.session.capabilities.get('getack')!='1024': return
+        names=self.tree.selection(); folder=pathlib.Path(self.folder.get())
+        if not names: return
+        names=[n for n in names if VALID.fullmatch(n) and not self.is_temp(n) and (not (folder/n).exists() or messagebox.askyesno('上書き',n+' を上書きしますか？'))]
+        if names: self.run(self.download_files,folder,names)
+
+    def download_files(self,port,folder,names):
+        ser=self.get_session(port)
+        self.command(ser,'STOP','OK STOP'); self.events.put(('active',None)); self.cleanup_temp(port,ser)
+        if ser.playinfo_supported: self.command(ser,'PLAYINFO OFF','OK PLAYINFO OFF')
+        try:
+            for name in names:
+                lines=self.command(ser,'GETACK '+name,'READY GETACK ',15)
+                size,chunk=map(int,lines[-1].split()[2:]); data=bytearray()
+                if chunk!=1024 or not 0<=size<=4000000: raise RuntimeError('GETACK header')
+                while len(data)<size:
+                    ser.binary_data=bytearray(); ser.binary_ready.clear(); ser.binary_remaining=min(chunk,size-len(data))
+                    ser.serial.write(f'ACK {len(data)}\n'.encode())
+                    if not ser.binary_ready.wait(15): raise TimeoutError('GETACK binary timeout')
+                    data.extend(ser.binary_data)
+                    self.events.put(('status',f'PC転送 {len(data):,}/{size:,} bytes'))
+                ser.serial.write(f'ACK {size}\n'.encode())
+                end=time.monotonic()+15
+                while True:
+                    line=ser.next_response(max(.01,end-time.monotonic()))
+                    if line.startswith('ERR') or time.monotonic()>end: raise RuntimeError(line)
+                    if line.startswith('OK GETACK '): break
+                _,_,n,crc=line.split()
+                if int(n)!=size or int(crc,16)!=zlib.crc32(data)&0xffffffff: raise RuntimeError('GETACK CRC/size mismatch')
+                with tempfile.NamedTemporaryFile(dir=folder,delete=False) as f: tmp=pathlib.Path(f.name); f.write(data)
+                try: os.replace(tmp,folder/name)
+                finally: tmp.unlink(missing_ok=True)
+                self.log('PC転送完了: '+name)
+        finally:
+            ser.binary_remaining=0
+            if ser.playinfo_supported: self.command(ser,'PLAYINFO ON 200','OK PLAYINFO ON')
+            self.events.put(('local_refresh',None)); self.events.put(('status','接続中'))
+
+    def choose_folder(self):
+        path = filedialog.askdirectory(initialdir=self.folder.get())
+        if path:
+            self.folder.set(path)
+            self.refresh_local()
+
+    def parent_folder(self):
+        self.folder.set(str(pathlib.Path(self.folder.get()).parent))
+        self.refresh_local()
+
+    def refresh_local(self):
+        # 読めないフォルダでは既存一覧を維持する。
+        try:
+            folder = pathlib.Path(self.folder.get()).expanduser().resolve()
+            entries = []
+            for path in folder.iterdir():
+                try:
+                    if path.is_dir(): entries.append((path, True, 0))
+                    elif path.suffix.lower() in ('.mgs', '.vgm', '.vgz') and path.is_file():
+                        entries.append((path, False, path.stat().st_size))
+                except OSError: continue
+            entries.sort(key=lambda item: (not item[1], item[0].name.casefold()))
+        except OSError as exc:
+            self.local_count.set(f'フォルダ取得失敗: {exc}')
+            return
+        self.folder.set(str(folder))
+        self.local_tree.delete(*self.local_tree.get_children())
+        self.local_paths = {}
+        self.local_metadata = {}
+        self.show_mgs_detail()
+        for i, (path, directory, size) in enumerate(entries):
+            key = str(i); self.local_paths[key] = (path, directory)
+            version, comment = read_mgs_header(path) if not directory and path.suffix.lower() == '.mgs' else ('', '')
+            title = comment.splitlines()[0] if comment else ''
+            if not directory and path.suffix.lower() != '.mgs':
+                title, comment = read_file(path)
+                version = 'GD3' if comment else ''
+            self.local_metadata[key] = (version, comment)
+            self.local_tree.insert('', 'end', iid=key, text=('[DIR] ' if directory else '') + path.name,
+                                   values=(title, '' if directory else f'{size:,}'))
+        self.mark_local()
+        self.source = None; self.source_name.set('（未選択）')
+        self.local_count.set(f'容量: {sum(item[2] for item in entries):,} bytes   {sum(not item[1] for item in entries)} 曲')
+        self.config['folder'] = str(folder)
+        try: self.save_config()
+        except OSError as exc: self.log(f'設定保存失敗: {exc}')
+
+    def show_mgs_detail(self, version="", comment=""):
+        self.mgs_detail.configure(state="normal")
+        self.mgs_detail.delete("1.0", "end")
+        if version: self.mgs_detail.insert("1.0", comment + "\nFormat: " + version)
+        self.mgs_detail.configure(state="disabled")
+
+    def local_selected(self, _event=None):
+        sel = self.local_tree.selection()
+        if not sel or sel[0] not in self.local_paths:
+            self.source = None
+            self.show_mgs_detail()
+            return
+        self.clear_other(self.tree)
+        path, directory = self.local_paths[sel[0]]
+        self.show_mgs_detail(*self.local_metadata.get(sel[0], ("", "")))
+        self.source = None if directory else path
+        self.source_name.set('（未選択）' if directory else path.name)
+
+    def clear_other(self, tree):
+        if tree.selection(): tree.selection_remove(*tree.selection())
+
+    def remote_selected(self, _event=None):
+        sel = self.tree.selection()
+        if sel and _event is not None: self.clear_other(self.local_tree)
+        name = sel[0] if sel else self.active
+        _, detail = display(self.remote_tags.get(name))
+        self.remote_detail.configure(state='normal')
+        self.remote_detail.delete('1.0','end')
+        self.remote_detail.insert('1.0',detail)
+        self.remote_detail.configure(state='disabled')
+
+    def local_open(self, event):
+        key = self.local_tree.identify_row(event.y)
+        if key and self.local_paths[key][1]:
+            self.folder.set(str(self.local_paths[key][0]))
+            self.refresh_local()
+            return 'break'
+        if key:
+            self.local_tree.selection_set(key)
+            self.local_selected()
+            self.start_upload(True)
+            return 'break'
+
+    def loop_count(self):
+        return 0 if self.loops.get().strip() == '∞' else int(self.loops.get())
+
+    def update_loop_options(self, *_):
+        try:
+            infinite = self.loop_count() == 0
+        except ValueError:
+            infinite = False
+        state = 'disabled' if infinite else 'normal'
+        self.seconds_entry.configure(state=state)
+        self.fade_check.configure(state=state)
+
+    def play_double_click(self, event):
+        if self.busy or self.tree.identify_region(event.x, event.y) not in ('tree', 'cell'):
+            return
+        name = self.tree.identify_row(event.y)
+        if name:
+            self.tree.selection_set(name)
+            self.run(self.simple, 'SELECT ' + name)
+            return 'break'
+
+    def log(self, msg):
+        self.events.put(('log', str(msg)))
+
+    def save_config(self):
+        self.config['tracks'] = self.metadata
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.settings.with_suffix('.tmp')
+        tmp.write_text(json.dumps(self.config, ensure_ascii=False), encoding='utf-8')
+        tmp.replace(self.settings)
+
+    def send_raw(self):
+        cmd = self.raw_command.get().strip()
+        if cmd and self.busy:
+            self.log('処理中: コマンド未送信 ' + cmd)
+            return
+        if cmd:
+            if cmd.upper().startswith(('PUT ', 'PUTACK ', 'LOAD ')) or '\n' in cmd or '\r' in cmd:
+                messagebox.showwarning('送信', 'バイナリ転送コマンドは使用できません')
+                return
+            # ポート未選択など、送信を開始できない場合は入力を残す。
+            if not self.port.get():
+                messagebox.showwarning('ポート未選択', 'COMポートを選択してください')
+                return
+            self.run(self.raw, cmd)
+            # 連続する同一コマンドは履歴に重複登録しない。
+            if not self.raw_history or self.raw_history[-1] != cmd:
+                self.raw_history.append(cmd)
+            self.raw_history_index = len(self.raw_history)
+            self.raw_draft = ''
+            self.raw_command.set('')
+            self.raw_entry.focus_set()
+
+    def move_raw_history(self, direction):
+        # 入力欄にフォーカスがある時だけ上下キーで履歴を移動する。
+        count = len(self.raw_history)
+        if not count:
+            return 'break'
+        if self.raw_history_index == count and direction < 0:
+            self.raw_draft = self.raw_command.get()
+        self.raw_history_index = max(0, min(count, self.raw_history_index + direction))
+        text = (self.raw_draft if self.raw_history_index == count
+                else self.raw_history[self.raw_history_index])
+        self.raw_command.set(text)
+        self.raw_entry.icursor('end')
+        return 'break'
+
+    def raw(self, port, cmd):
+        if cmd.upper() in ('DEBUG ON', 'DEBUG OFF'):
+            return self.set_debug(port, cmd.upper().endswith('ON'))
+        ser = self.get_session(port)
+        self.monitor_event.set()
+        self.events.put(('monitor_on', None))
+        self.log('TX  ' + cmd)
+        # 手動コマンドも設定画面と同じ再起動・再接続経路を通す。
+        if ser.capabilities.get('mode') == 'BTSETUP':
+            if cmd == 'BTEXIT': return self.setup_exit(port)
+            if cmd.startswith('BTNAME '):
+                self.command(ser, 'BTNAME '+self.validate_btname(cmd[7:]), 'OK BTNAME')
+                return self.read_btname(ser)
+        if self.has_btname(ser.capabilities):
+            if cmd == 'BTSETUP' and ser.capabilities.get('btsetup') == '1': return self.setup_enter(port)
+            if cmd == 'BTNAME?':
+                return self.read_btname(ser)
+            if cmd.startswith('BTNAME '):
+                return self.set_btname(port, self.validate_btname(cmd[7:]))
+        ser.discard_responses()
+        ser.serial.write((cmd + '\n').encode('utf-8' if cmd.startswith('BTNAME ') else 'ascii'))
+        # 応答のない m なども許容する。受信は単一リーダーに任せる。
+        time.sleep(0.35)
+
+    def toggle_debug(self):
+        if self.busy or not self.port.get():
+            self.debug_check.state(['alternate'])
+            return
+        self.run(self.set_debug, self.debug.get())
+
+    def set_debug(self, port, enabled):
+        cmd = 'DEBUG ON' if enabled else 'DEBUG OFF'
+        try:
+            self.command(self.get_session(port), cmd, 'OK DEBUG')
+            self.log(cmd + ' OK')
+            self.events.put(('debug', enabled))
+        except Exception:
+            self.events.put(('debug', None))
+            raise
+
+    def start_analysis(self):
+        if self.busy: return
+        source = self.source
+        if source is None or source.suffix.lower() != '.mgs':
+            messagebox.showinfo('MGS解析', 'MGSファイルを選択してください'); return
+        candidate = pathlib.Path(self.converter.get() or 'kss2vgm.exe')
+        if not candidate.is_file():
+            self.choose_converter(); candidate = pathlib.Path(self.converter.get())
+            if not candidate.is_file(): return
+        self.busy = True
+        def job():
+            try:
+                # 無限ループ解析を流用。転送・設定変更はしない。
+                data = self._convert_mgs(source, INFINITE_CAP, 0, str(candidate.resolve()), False)
+                total, marker, period = inspect_vgm(data)
+                from vgm_chips import optimize_chips
+                try:
+                    _, disabled = optimize_chips(data)
+                    chips = ' / '.join(c for c in ('OPLL','PSG','SCC') if c not in disabled)
+                except ValueError: chips = '未判定'
+                if marker is None or not period: raise ValueError('ループ情報を確定できません')
+                result = f'{source.name}\nイントロ: {(total-period)/RATE:.3f} 秒\nループ周期: {period/RATE:.3f} 秒\n使用音源（推定）: {chips}\n解析方式・詳細はログを参照'
+                self.log(result); self.events.put(('analysis', result))
+            except Exception as exc:
+                self.log(f'MGS解析失敗: {exc}'); self.events.put(('error', str(exc)))
+            finally: self.events.put(('done', None))
+        threading.Thread(target=job, daemon=True).start()
+
+    def part_click(self, event):
+        ser = self.session
+        if self.busy or not ser or ser.read_error or ser.capabilities.get('partmute') != '1': return
+        sample = ser.telemetry
+        if not sample or not sample[1] or time.monotonic()-sample[0] >= 1.5: return
+        w = max(100,self.meter.winfo_width())
+        if event.y < 18:
+            if event.num != 1: return
+            # 上段の音源名と全解除。
+            for x, cmd in getattr(self, '_part_groups', []):
+                if abs(event.x-x)<25: self.run(self.part_send,ser,cmd); return
+            return
+        step=(w-72)/17; x=18
+        for i in range(17):
+            if i in (6,9,12): x+=12
+            if x<=event.x<x+step:
+                cmd=f'SOLO {i+1}' if event.num==3 else f'MUTE TOGGLE {1<<i:x}'
+                self.run(self.part_send,ser,cmd); return
+            x+=step
+
+    def part_send(self, port, ser, cmd):
+        if self.session is ser: self.command(ser,cmd,'OK MUTE',timeout=2)
+
+    def draw_meter(self):
+        now = time.monotonic()
+        ser = self.session
+        if ser is not self.meter_session:
+            self.meter_session = ser; self.last_sample = None
+            self.meter_values = [0.0]*17; self.meter_peaks = [0.0]*17
+            self.meter_hold = [0.0]*17
+        sample = ser.telemetry if ser and ser.port == self.port.get() and not ser.read_error else None
+        fresh = sample is not None and now-sample[0] < 1.5
+        running = fresh and sample[1]
+        new = fresh and sample is not self.last_sample
+        if new:
+            self.last_sample = sample
+            self.meter_samples += 1
+            self.meter_age_ms = int((now-sample[0])*1000)
+        for i in range(17):
+            v = max(0.0, self.meter_values[i]-0.10) if running else 0.0
+            if new and running:
+                # 対数目盛。音源ごとの実測値に合わせた暫定スケール。
+                target = min(1.0, math.log1p(sample[4][i])/math.log1p(4096))
+                v = max(v, target)
+            self.meter_values[i] = v
+            if v >= self.meter_peaks[i]:
+                self.meter_peaks[i] = v; self.meter_hold[i] = now+0.45
+            elif now > self.meter_hold[i]: self.meter_peaks[i] = max(v, self.meter_peaks[i]-0.06)
+            if not running: self.meter_peaks[i] = 0
+        c = self.meter
+        w = max(100,c.winfo_width()); h = max(80,c.winfo_height())
+        # 同じCanvas項目を再利用し、毎秒数千個の生成・削除を避ける。
+        if getattr(self, '_meter_size', None) != (w,h):
+            c.delete('all'); self._meter_size = (w,h); self._meter_items = {}; self._meter_colors = {}
+        items = self._meter_items
+        supported = bool(ser and ser.capabilities.get('partmute') == '1')
+        state = ser.part_state if supported and running else None
+        effective, solo = (state[1],state[2]) if state else (0,0)
+        self._part_groups = [(w*.30,'MUTE TOGGLE 1ff'),(w*.47,'MUTE TOGGLE e00'),(w*.64,'MUTE TOGGLE 1f000'),(w*.85,'MUTE CLEAR')]
+        for k, ((gx,_),text) in enumerate(zip(self._part_groups,('FM','PSG','SCC','全解除'))):
+            key=('group',k)
+            if key not in items: items[key]=c.create_text(gx,8,text=text,fill='#d4dce5',font=('TkDefaultFont',9))
+            c.itemconfigure(items[key],state='normal' if supported else 'hidden')
+        labels = [f'{g}{i+1}' for g,n in [('F',6),('R',3),('P',3),('S',5)] for i in range(n)]
+        step = (w-36-3*12)/17; x = 18
+        for i,label in enumerate(labels):
+            if i in (6,9,12): x += 12
+            color = '#48c9a0' if i<6 else '#e9ad58' if i<9 else '#62aef4' if i<12 else '#bc91ef'
+            muted = bool(effective & (1<<i))
+            if muted: color = "#48505a"
+            for j in range(10):
+                y = h-21-j*6
+                key=(i,j); fill=color if self.meter_values[i]*10>j else ('#20252a' if muted else '#29343e')
+                if key not in items: items[key]=c.create_rectangle(x+3,y-4,x+step-3,y,fill=fill,outline='')
+                elif self._meter_colors.get(key) != fill: c.itemconfigure(items[key],fill=fill)
+                self._meter_colors[key] = fill
+            y=h-21-min(9,int(self.meter_peaks[i]*10))*6-5
+            key=(i,'peak')
+            if key not in items: items[key]=c.create_line(x+3,y,x+step-3,y,fill='#f6e6b4',width=2)
+            c.coords(items[key],x+3,y,x+step-3,y)
+            c.itemconfigure(items[key],state='normal' if self.meter_peaks[i]>0 else 'hidden')
+            if (i,'label') not in items: items[i,'label']=c.create_text(x+step/2,h-8,text=label,fill='#d4dce5',font=('TkDefaultFont',9))
+            c.itemconfigure(items[i,'label'],text=('■' if muted else label),fill='#ffd36a' if solo==i+1 else '#68717b' if muted else '#d4dce5')
+            x += step
+        if 'title' not in items: items['title']=c.create_text(8,5,anchor='nw',fill='#a6b5c4',font=('TkDefaultFont',8))
+        c.itemconfigure(items['title'],text='LEVEL  /  '+('LIVE' if fresh else 'WAIT'))
+        if fresh and not running and new and self.active and not self.busy:
+            self.active = None
+            self.mark_local()
+            for name in self.tree.get_children(): self.tree.item(name, text=name)
+            self.play_label.set("停止"); self.progress['value'] = 0
+        if running and not self.busy:
+            self.update_time(sample[2]/1000+min(0.25,now-sample[0]), sample[3])
+        self.root.after(50,self.draw_meter)
+
+    def update_time(self, value, actual_loops=None):
+        if not self.active: return
+        if self.last_elapsed is not None and value + 0.5 < self.last_elapsed:
+            self.repeats += 1
+        self.last_elapsed = value
+        meta = self.metadata.get(self.active, {})
+        total = meta.get('total', 0)
+        period = meta.get('loop', 0)
+        pos = value
+        loops = self.repeats
+        if total and period and value >= total:
+            loops += 1 + int((value-total)/period)
+            pos = total-period+(value-total)%period
+        if actual_loops is not None: loops = actual_loops
+        def fmt(t): return f'{int(t)//60:02d}:{int(t)%60:02d}'
+        label = ('一時再生中: ' + self.temp_title) if self.temporary and self.active == self.temporary[1] else self.active
+        self.play_label.set(f'{label}   {fmt(pos)} / {fmt(total) if total else "--:--"}   LOOP: {loops}' + (' (推定)' if actual_loops is None else ''))
+        self.progress['value'] = min(100, pos/total*100) if total else 0
+
+    def receive(self, msg):
+        if msg.startswith('GD3COMMIT '):
+            tag = parse_line(msg)
+            if tag and self.session: self.events.put(('gd3',(self.session,{tag['file'].lstrip('/'):tag},False)))
+            return
+        if msg.startswith('BTEVENT connection='): self.bt_dirty.set()
+        match = re.match(r'^sec=([0-9.]+).*render64_us=', msg)
+        if match: self.debug_time = (time.monotonic(), float(match.group(1)))
+        if self.monitor_event.is_set():
+            # モニター表示だけは古い行を捨ててもよい。応答キューとは別。
+            with self.rx_log_lock:
+                if len(self.rx_logs) == self.rx_logs.maxlen: self.rx_log_dropped += 1
+                self.rx_logs.append('RX  ' + msg)
+
+    def communication_diag(self):
+        ser = self.session
+        if not ser:
+            self.log('通信診断: 未接続'); return
+        self.log(f'通信診断 RX={ser.telemetry_rx} BAD={ser.telemetry_bad} '
+                 f'BATCH_SKIP={ser.telemetry_batch} DRAW={self.meter_samples} '
+                 f'AGE_MS={self.meter_age_ms} RESPONSE_Q={ser.responses.qsize()} '
+                 f'GUI_Q={self.events.qsize()} LOG_DROP={self.rx_log_dropped}')
+
+    def toggle_monitor(self):
+        if self.monitor.get():
+            self.monitor_event.set()
+            if self.port.get() and not self.busy:
+                self.run(self.ensure_connected)
+        else:
+            self.monitor_event.clear()
+
+    def port_changed(self, _event=None):
+        self.device.set("機種: 未確認")
+        self.apply_caps({})
+        self.debug_check.state(['alternate'])
+        self.status.set("未確認")
+        if self.bt_window and self.bt_window.winfo_exists(): self.bt_window.destroy()
+        self.bt_window=None
+        self._port_pending=True
+        if not self.busy: self.switch_port()
+
+    def switch_port(self):
+        self._port_pending=False
+        if self.session: self.session.close(); self.session=None
+        self.debug_time=None; self.bt_dirty.clear(); self.bt_next_poll=0
+        self.remote_tags.clear(); self.active=None; self.tree.delete(*self.tree.get_children()); self.remote_count.set('0 曲'); self.capacity.set('容量: 未取得'); self.storage_bar['value']=0
+        self.play_label.set('未再生'); self.progress['value']=0
+        self.run(self.list_remote)
+
+    def scan(self):
+        try:
+            from serial.tools import list_ports
+            ports = [item.device for item in list_ports.comports()]
+        except ImportError:
+            ports = []
+        self.ports['values'] = ports
+        if ports and not self.port.get():
+            self.port.set(ports[0])
+
+    def drain(self):
+        # 制御イベントを先に処理し、モニターはまとめて描画する。
+        debug_sample = self.debug_time
+        if debug_sample is not getattr(self, "_last_debug_sample", None):
+            self._last_debug_sample = debug_sample
+            if debug_sample is not None and (not self.session or not self.session.playinfo_supported):
+                self.update_time(debug_sample[1])
+        try:
+            for _ in range(100):
+                kind, value = self.events.get_nowait()
+                if kind == 'monitor_on':
+                    self.monitor.set(True)
+                elif kind == 'debug':
+                    self.debug.set(bool(value)); self.debug_check.state(['!alternate'] if value is not None else ['alternate'])
+                elif kind == 'analysis':
+                    messagebox.showinfo('MGS解析', value, parent=self.root)
+                elif kind == 'time':
+                    if not self.session or not self.session.playinfo_supported: self.update_time(value)
+                elif kind == 'sync_active':
+                    ser, name = value
+                    if ser is self.session and ser.port == self.port.get() and name != self.active:
+                        self.active = name; self.last_elapsed = None; self.repeats = 0
+                        for item in self.tree.get_children():
+                            self.tree.item(item, text=('▶ ' if item == name else '') + item)
+                        self.mark_local(); self.remote_selected()
+                        if ser.telemetry: self.update_time(ser.telemetry[2]/1000, ser.telemetry[3])
+                elif kind == 'active':
+                    self.active = value; self.last_elapsed = None; self.repeats = 0
+                    for name in self.tree.get_children():
+                        self.tree.item(name, text=('▶ ' if name == value else '') + name)
+                    self.mark_local()
+                    self.remote_selected()
+                    if value: self.update_time(0)
+                    else: self.play_label.set('停止'); self.progress['value'] = 0
+                elif kind == 'gd3':
+                    ser, tags, replace = value
+                    if ser is self.session and ser.port == self.port.get():
+                        if replace: self.remote_tags.clear()
+                        self.remote_tags.update(tags)
+                        for name in self.tree.get_children():
+                            self.tree.set(name,'title',display(self.remote_tags.get(name))[0])
+                        self.remote_selected()
+                elif kind == 'meta':
+                    name, meta = value; self.metadata[name] = meta
+                    try: self.save_config()
+                    except OSError as exc: self.log(f'設定保存失敗: {exc}')
+                elif kind == 'fallback':
+                    request = value
+                    choice = simpledialog.askstring('ループ判定不能', '1: 有限演奏（秒数指定）\n2: 楽曲構造から推定\n3: 曲全体をループ\n4: 手動区間指定\nキャンセル: 中止', parent=self.root)
+                    request['choice'] = choice
+                    if choice in ('1','2','3','4'):
+                        request['seconds'] = simpledialog.askinteger('変換秒数', '変換する秒数 (1～3600)', minvalue=1, maxvalue=3600, initialvalue=120, parent=self.root)
+                    if choice == '4' and request.get('seconds'):
+                        request['begin'] = simpledialog.askfloat('開始', 'ループ開始秒', minvalue=0, parent=self.root)
+                        request['end'] = simpledialog.askfloat('終了', 'ループ終了秒', minvalue=0, parent=self.root)
+                    request['event'].set()
+                elif kind == 'log':
+                    self.logbox.configure(state='normal')
+                    self.logbox.insert('end', value + '\n')
+                    # Keep serial monitoring usable for long runs.
+                    if int(self.logbox.index('end-1c').split('.')[0]) > 1600:
+                        self.logbox.delete('1.0', '400.0')
+                    self.logbox.see('end')
+                    self.logbox.configure(state='disabled')
+                elif kind == 'status':
+                    self.status.set('接続中' if value.startswith('接続: ') else value)
+                elif kind == 'caps':
+                    self.apply_caps(value)
+                elif kind == 'bt':
+                    ser, fields = value
+                    if ser is self.session and ser.port == self.port.get(): self.show_bt(fields)
+                elif kind in ('btname', 'btname_saved'):
+                    ser, name = value
+                    if ser is self.session and ser.port == self.port.get():
+                        self.bt_boot_name = name
+                        self.bt_label.set('BT設定: ' + name)
+                        if ser.capabilities.get('btsetup') != '1': self.remember_btname(name)
+                        if kind == 'btname_saved':
+                            if self.bt_window and self.bt_window.winfo_exists(): self.bt_window.destroy(); self.bt_window = None
+                            self.log('BT起動時設定確認: ' + name)
+                elif kind == 'bt_connected':
+                    ser, mac = value
+                    if ser is self.session and self.bt_window and self.bt_window.winfo_exists():
+                        self.bt_window.destroy(); self.bt_window = None
+                elif kind == 'setup_note':
+                    if self.bt_window and self.bt_window.winfo_exists(): self.setup_note.set(value)
+                elif kind == 'setup_rows':
+                    if self.bt_window and self.bt_window.winfo_exists():
+                        self.setup_tree.delete(*self.setup_tree.get_children())
+                        for mac,(name,rssi,saved) in value.items():
+                            self.setup_tree.insert('', 'end', iid=mac, text=name, values=(rssi,mac,'済' if saved else ''))
+                elif kind == 'btlist':
+                    self.show_bt_list(value)
+                elif kind == 'local_refresh':
+                    self.refresh_local()
+                elif kind == 'device':
+                    self.device.set(value)
+                elif kind == 'capacity':
+                    total, used = value
+                    self.capacity.set(f'容量: {used:,} / {total:,} bytes ({used/total:.1%})' if total else '容量: 未取得')
+                    self.storage_bar['value'] = min(100, used/total*100) if total else 0
+                elif kind == 'files':
+                    self.remote_count.set(f'{len(value)} 曲')
+                    selected = self.tree.selection()
+                    scroll = self.tree.yview()
+                    self.tree.delete(*self.tree.get_children())
+                    for name, size in value:
+                        self.tree.insert('', 'end', iid=name, text=('▶ ' if name == self.active else '') + name, values=(display(self.remote_tags.get(name))[0], f'{size:,}'))
+                    for name in selected:
+                        if self.tree.exists(name): self.tree.selection_add(name)
+                    if scroll: self.tree.yview_moveto(scroll[0])
+                    self.remote_tags = {k:v for k,v in self.remote_tags.items() if self.tree.exists(k)}
+                    self.remote_selected()
+                elif kind == 'confirm_upload':
+                    self.upload_approved = messagebox.askyesno(
+                        '演奏中', '演奏を中止して転送しますか？\n「いいえ」でキャンセルします。')
+                    self.upload_confirmation.set()
+                elif kind == 'done':
+                    self.busy = False
+                    if getattr(self,'_port_pending',False):
+                        self.switch_port(); continue
+                    if self.status.get() == '処理中':
+                        self.status.set('接続中' if self.session and not self.session.read_error else '未確認')
+                elif kind == 'error':
+                    messagebox.showerror('エラー', value)
+        except queue.Empty:
+            pass
+        with self.rx_log_lock:
+            lines = list(self.rx_logs)
+            self.rx_logs.clear()
+        if lines:
+            self.logbox.configure(state='normal')
+            self.logbox.insert('end', '\n'.join(lines) + '\n')
+            if int(self.logbox.index('end-1c').split('.')[0]) > 1600:
+                self.logbox.delete('1.0', '400.0')
+            self.logbox.see('end')
+            self.logbox.configure(state='disabled')
+        if self.session and self.session.read_error and self.session is not getattr(self, '_failed_port_session', None):
+            self._failed_port_session = self.session
+            self.scan()
+        ser = self.session
+        if (not self.busy and ser and not ser.read_error and ser.port == self.port.get()
+                and ser.capabilities.get('mode') != 'BTSETUP'
+                and self.has_btname(ser.capabilities) and ser.ready_count != ser.ready_handled):
+            self.run(self.recover_btname_boot, ser, quiet=True)
+        self.root.after(80, self.drain)
+
+    def run(self, func, *args, quiet=False):
+        if self.busy:
+            return
+        if not self.port.get():
+            messagebox.showwarning('ポート未選択', 'COMポートを選択してください')
+            return
+        self.busy = True
+        if not quiet: self.status.set('処理中')
+        port = self.port.get()
+
+        def job():
+            try:
+                func(port, *args)
+            except Exception as exc:
+                self.log(f'ERROR: {exc}')
+                self.events.put(('done', None))
+                self.events.put(('error', str(exc)))
+            else:
+                self.events.put(('done', None))
+        threading.Thread(target=job, daemon=True).start()
+
+    def get_session(self, port):
+        if self.session and (self.session.port != port or self.session.read_error):
+            self.session.close()
+            self.session = None
+        if not self.session:
+            self.session = PortSession(port, self.receive)
+            self.log(f'接続: {port}')
+            try:
+                # 起動直後の未準備状態を考慮し、読み取り専用STATUSだけ再試行。
+                for attempt in range(3):
+                    try:
+                        info = self.command(self.session, 'STATUS', 'OK STATUS', timeout=2)
+                        break
+                    except RuntimeError:
+                        if attempt == 2:
+                            # USB CDC機器向け: 無応答時のみDTRを有効にして再試行。
+                            self.session.serial.dtr = True
+                            time.sleep(0.3)
+                            info = self.command(self.session, 'STATUS', 'OK STATUS', timeout=2)
+                            break
+                        time.sleep(0.3)
+                fields = dict(re.findall(r'(\w+)=([^\s]+)', ' '.join(info)))
+                self.session.capabilities = fields
+                self.events.put(('caps', fields))
+                self.events.put(('device', fields.get('model','機種: 未確認')+' '+fields.get('fw','')))
+                if fields.get('playinfo') == '1':
+                    if self.has_btname(fields):
+                        self.restore_btname_session(self.session)
+                    else:
+                        self.command(self.session, 'PLAYINFO ON 200', 'OK PLAYINFO ON')
+                        self.session.playinfo_supported = True
+                if fields.get('btmanage') == '1':
+                    self.bt_history(self.session); self.bt_status(self.session)
+                elif self.has_btname(fields):
+                    self.read_btname(self.session)
+            except Exception as exc:
+                self.log(f'機種確認/PLAYINFO: {exc}')
+        return self.session
+
+    def ensure_connected(self, port):
+        self.get_session(port)
+        self.events.put(('status', f'接続: {port}'))
+
+    @staticmethod
+    def command(ser, cmd, success, timeout=8):
+        ser.discard_responses()
+        ser.serial.write((cmd + '\n').encode('utf-8' if cmd.startswith('BTNAME ') else 'ascii'))
+        deadline = time.monotonic() + timeout
+        lines = []
+        while time.monotonic() < deadline:
+            try:
+                line = ser.next_response(max(0.05, deadline - time.monotonic()))
+            except TimeoutError:
+                break
+            lines.append(line)
+            if line.startswith('ERR'):
+                raise RuntimeError(line)
+            if line.startswith(success):
+                return lines
+        raise RuntimeError(f'{cmd}: 応答待ちタイムアウト。通信状態を確認してください。')
+
+    def poll_state(self):
+        # 一覧取得とは独立した軽量な状態照会。転送・設定操作には割り込まない。
+        ser = self.session
+        if (not self.busy and ser and not ser.read_error and ser.port == self.port.get()
+                and ser.capabilities.get('playinfo') == '1'
+                and ser.capabilities.get('mode') != 'BTSETUP'):
+            self.run(self.sync_state, ser, quiet=True)
+        self.root.after(1500, self.poll_state)
+
+    def sync_state(self, port, ser):
+        if self.session is not ser: return
+        try:
+            if getattr(ser,"capabilities",{}).get("partmute") == "1":
+                self.command(ser,"MUTE?","OK MUTE",timeout=2)
+            sample = ser.telemetry
+            if not sample or time.monotonic()-sample[0] > 1.5: return
+            if not sample[1]:
+                if ser.list_pending: self.list_remote(port)
+                return
+            lines = self.command(ser, 'INFO', 'INFO ', timeout=2)
+            name = parse_active_info(lines[-1])
+            latest = ser.telemetry
+            if not name or not latest or not latest[1]: return
+            tag = ser.pending_track_tag
+            if tag and tag['file'].lstrip('/') == name:
+                self.events.put(('gd3',(ser,{name:tag},False)))
+                ser.pending_track_tag = None
+            self.events.put(('sync_active',(ser,name)))
+        except Exception as exc:
+            self.log(f'再生状態照会: {exc}')
+
+    def list_remote(self, port, *, strict=False):
+        ser = self.get_session(port)
+        if ser.capabilities.get('mode') == 'BTSETUP':
+            self.events.put(('status','BT設定モード：設定から終了・復帰'))
+            if strict: raise RuntimeError('BT設定モードでは一覧取得できません')
+            return
+        # 自動再生前の厳密経路は従来通り。通常更新は停止確認を先行する。
+        if not strict and ser.capabilities.get('playinfo') == '1':
+            status = self.command(ser, 'STATUS', 'OK STATUS')
+            if not any('playing=0' in line.split() for line in status):
+                ser.list_pending = True
+                self.events.put(('status','一覧更新予約：停止後に取得'))
+                return
+        lines = self.command(ser, 'LIST', 'OK LIST', timeout=15)
+        files = []
+        capacity = (0, 0)
+        for line in lines:
+            if line.startswith('FS '):
+                self.events.put(('status', f'接続: {port}'))
+                match = re.search(r'\btotal=(\d+)\s+used=(\d+)', line)
+                if match: capacity = tuple(map(int, match.groups()))
+            if line.startswith('FILE '):
+                try:
+                    name, size = line[5:].rsplit(' ', 1)
+                    name = name.lstrip('/')
+                    if not self.is_temp(name):
+                        files.append((name, int(size)))
+                except ValueError:
+                    continue
+        self.events.put(('capacity', capacity))
+        self.events.put(('files', files))
+        self.log(f'一覧取得: {len(files)}曲')
+        ser.list_pending = False
+        self.refresh_gd3(ser, strict=strict)
+
+    def refresh_gd3(self, ser, *, strict=False):
+        # 停止中だけ全曲タグを取得。未対応機種には送信しない。
+        if ser.capabilities.get('gd3') != '1': return
+        try:
+            status = self.command(ser,'STATUS','OK STATUS')
+            if not any('playing=0' in line.split() for line in status):
+                if strict: raise RuntimeError('停止状態を確認できません')
+                ser.list_pending = True
+                return
+            lines = self.command(ser,'GD3LIST','OK GD3LIST',timeout=120)
+            tags = {}
+            for line in lines:
+                if line.startswith('GD3 '):
+                    tag = parse_line(line)
+                    if tag: tags[tag['file'].lstrip('/')] = tag
+            self.events.put(('gd3',(ser,tags,True)))
+        except Exception as exc:
+            self.log(f'GD3一覧取得失敗: {exc}')
+            if strict: raise
+
+    def simple(self, port, cmd):
+        had_temp = bool(self.temporary)
+        ser = self.get_session(port)
+        self.command(ser, cmd, 'OK ', timeout=90 if cmd.startswith('SELECT ') else 8)
+        if cmd == 'STOP': self.refresh_gd3(ser)
+        self.log(cmd + ' OK')
+        if cmd.startswith('SELECT '): self.events.put(('active', cmd[7:]))
+        elif cmd == 'STOP': self.events.put(('active', None))
+        if cmd == 'STOP' or (cmd.startswith('SELECT ') and self.temporary and cmd[7:] != self.temporary[1]):
+            self.cleanup_temp(port, ser)
+        if cmd.startswith('DELETE ') or (cmd == 'STOP' and had_temp) or (had_temp and not self.temporary):
+            self.list_remote(port)
+
+    def cleanup_temp(self, port, ser):
+        if self.temporary and self.temporary[0] == port:
+            name = self.temporary[1]
+            self.command(ser, 'DELETE ' + name, 'OK ')
+            self.temporary = None
+            self.log('一時ファイル削除: ' + name)
+
+    def poll_temp(self):
+        if self.temporary and not self.busy and self.port.get() == self.temporary[0]:
+            self.run(self.check_temp)
+        self.root.after(2000, self.poll_temp)
+
+    def check_temp(self, port):
+        ser = self.get_session(port)
+        info = self.command(ser, 'STATUS', 'OK STATUS')
+        if any(re.search(r'\bplaying=0\b', line) for line in info):
+            self.cleanup_temp(port, ser)
+            self.events.put(('active', None))
+            self.list_remote(port)
+
+    def selected(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo('選択', 'ファイルを選択してください')
+            return None
+        return sel[0]
+
+    def play_selected(self):
+        name = self.selected()
+        if name:
+            self.run(self.simple, 'SELECT ' + name)
+
+    def delete_selected(self):
+        name = self.selected()
+        if name and name == self.active:
+            messagebox.showwarning('削除', '演奏を停止してから削除してください')
+            return
+        if name and messagebox.askyesno('削除確認', f'{name} をLittleFSから削除しますか？'):
+            self.run(self.simple, 'DELETE ' + name)
+
+    def choose_converter(self):
+        current = pathlib.Path(self.converter.get()) if self.converter.get() else pathlib.Path.cwd() / 'kss2vgm.exe'
+        p = filedialog.askopenfilename(title='kss2vgm.exeを選択', parent=self.root,
+                initialdir=str(current.parent), initialfile=current.name,
+                filetypes=[('実行ファイル', '*.exe'), ('すべて', '*.*')])
+        if p:
+            self.converter.set(p)
+            self.config['converter'] = p
+            try: self.save_config()
+            except OSError as exc: self.log(f'設定保存失敗: {exc}')
+
+    def choose_upload(self):
+        path = filedialog.askopenfilename(title='転送する曲',
+                filetypes=[('VGM / VGZ / MGS', '*.vgm *.vgz *.mgs'), ('すべて', '*.*')])
+        if not path:
+            return
+        self.source = pathlib.Path(path)
+        self.source_name.set(self.source.name)
+
+    def start_upload(self, temporary=False):
+        if self.busy:
+            return
+        if self.temporary and self.temporary[0] != self.port.get():
+            messagebox.showwarning('一時再生', '元のポートに戻り、一時再生を停止してください')
+            return
+        source = self.source
+        if source is None or not source.is_file():
+            messagebox.showinfo('ファイル選択', '転送するファイルを選択してください')
+            return
+        if source.suffix.lower() not in ('.mgs', '.vgm', '.vgz'):
+            messagebox.showerror('ファイル形式', 'MGS / VGM / VGZ を選択してください')
+            return
+        name = source.stem + '.vgz' if source.suffix.lower() != '.vgz' else source.name
+        if not temporary and not VALID.fullmatch(name):
+            messagebox.showerror('ファイル名', '半角英数字・_・-・. の55文字以内の名前にしてください')
+            return
+        try:
+            loops = self.loop_count()
+            if not 0 <= loops <= 99:
+                raise ValueError()
+        except ValueError:
+            messagebox.showerror('ループ回数', '0～99を指定してください（0=無限）')
+            return
+        if loops == 0:
+            seconds, do_fade = INFINITE_CAP, False
+        else:
+            try:
+                seconds = int(self.seconds.get())
+                if not 1 <= seconds <= 3600:
+                    raise ValueError()
+            except ValueError:
+                messagebox.showerror('秒数', '1～3600を指定してください')
+                return
+            do_fade = self.fade.get()
+        if source.suffix.lower() == '.mgs':
+            candidate = pathlib.Path(self.converter.get()) if self.converter.get() else pathlib.Path.cwd() / 'kss2vgm.exe'
+            if not candidate.is_file(): candidate = pathlib.Path.cwd() / 'kss2vgm.exe'
+            if not candidate.is_file():
+                self.choose_converter()
+                candidate = pathlib.Path(self.converter.get())
+                if not candidate.is_file(): return
+            if self.converter.get() and pathlib.Path(self.converter.get()).is_file():
+                self.config['converter'] = str(candidate.resolve())
+                try: self.save_config()
+                except OSError as exc: self.log(f'設定保存失敗: {exc}')
+            converter = str(candidate.resolve())
+        else: converter = ''
+        if temporary:
+            import uuid
+            name = 'MSX_TMP_' + uuid.uuid4().hex[:16] + '.vgz'
+        self.run(self.upload_file, source, name, seconds, loops, converter, do_fade, temporary)
+
+    def _convert(self, converter, source, target, play_seconds, loops=None):
+        args = [converter, f'-p{play_seconds}']
+        if loops is not None:
+            args.append(f'-l{loops}')
+        args += [f'-o{target}', str(source)]
+        result = subprocess.run(args, capture_output=True, text=True,
+                                errors='replace', timeout=240)
+        if result.returncode or not target.is_file():
+            raise RuntimeError(f'KSS2VGM変換失敗 (exit={result.returncode}):\n'
+                               + (result.stderr or result.stdout)[-600:]
+                               + '\nkss2vgm 0.1.4以降（-l対応版）を使用してください。')
+        data = target.read_bytes()
+        samples, _, _ = inspect_vgm(data)
+        if samples <= 0:
+            raise RuntimeError('変換結果のVGMに再生時間がありません')
+        return data, samples
+
+    def convert_mgs(self, source, seconds, loops, converter_name, do_fade):
+        try:
+            return self._convert_mgs(source, seconds, loops, converter_name, do_fade)
+        except ValueError as exc:
+            if loops != 0: raise
+            self.log(f'ループ判定不能: {exc}')
+            request = {'event': threading.Event()}
+            self.events.put(('fallback', request)); request['event'].wait()
+            choice, cap = request.get('choice'), request.get('seconds')
+            if not cap or choice not in ('1','2','3','4'): return None
+            with tempfile.TemporaryDirectory() as tmp:
+                data, samples = self._convert(converter_name, source, pathlib.Path(tmp)/'fallback.vgm', cap)
+            from vgm_loop import parse, _cut_times, make_loop_structure
+            if choice == '1': return data
+            if choice == '2': return make_loop_structure(data)
+            start, total, events = parse(data)
+            if choice == '3': begin, end = 0, total
+            else:
+                if request.get('begin') is None or request.get('end') is None: return None
+                begin, end = round(request['begin']*RATE), round(request['end']*RATE)
+            if not 0 <= begin < end <= total: raise ValueError('ループ区間が範囲外です')
+            return _cut_times(data, start, events, begin, end)
+
+    def _convert_mgs(self, source, seconds, loops, converter_name, do_fade):
+        """Probe -lN output duration, then generate enough audio for the full fade."""
+        converter = converter_path(converter_name)
+        # Check CLI compatibility instead of silently ignoring the loop setting.
+        help_result = subprocess.run([converter], capture_output=True, text=True,
+                                     errors='replace', timeout=10)
+        help_text = help_result.stdout + help_result.stderr
+        if '-l<num>' not in help_text:
+            raise RuntimeError('指定ループ回数を使うには -l 対応の kss2vgm 0.1.4以降が必要です')
+        # -lN supported by kss2vgm 0.1.4+, only for MGS.
+        # The converter stops at the earlier of -p and the Nth MGS loop.
+        if loops == 0:
+            from vgm_loop import make_loop, make_loop_timed
+            with tempfile.TemporaryDirectory(prefix='msonix_loop_') as tmp:
+                self.log(f'無限ループ検出: -l1/-l2/-l3、内部上限{INFINITE_CAP}秒（演奏時間）')
+                versions = []
+                for i in (1, 2, 3):
+                    data, samples = self._convert(converter, source, pathlib.Path(tmp)/f'loop{i}.vgm', INFINITE_CAP, i)
+                    if samples >= INFINITE_CAP * RATE - 882:
+                        raise ValueError('無限ループ検出: 内部上限3600秒に到達。有限回数を指定してください')
+                    versions.append(data)
+                    self.log(f'  -l{i}: {samples:,} samples ({samples/RATE:.3f}秒)')
+                # Probe -l1 with a different -p to distinguish the 0.1.4
+                # trailing-sample behavior from a converter that fixes it.
+                first_samples = struct.unpack_from('<I', versions[0], 0x18)[0]
+                probe_cap = min(INFINITE_CAP-1, (first_samples+RATE-1)//RATE+1)
+                try:
+                    self.log(f'末尾補正確認: -p{probe_cap} -l1')
+                    probe, _ = self._convert(converter, source, pathlib.Path(tmp)/'loop1_probe.vgm', probe_cap, 1)
+                    data, diag = make_loop_timed(*versions, probe, INFINITE_CAP, probe_cap)
+                    self.log('ループ判定: ドライバ到達時刻方式 / ' +
+                             ('末尾サンプル補正あり' if diag['mode']=='padded' else '補正不要'))
+                    self.log('補正後: ' + ' / '.join(f'{n:,}' for n in diag['stops']) + ' samples')
+                    self.log('周期: ' + ' / '.join(f'{n:,}' for n in diag['periods']) + ' samples')
+                    jitter = abs(diag['periods'][0]-diag['periods'][1])
+                    self.log(f'周期差: {jitter} samples ({jitter/RATE*1000:.3f}ms)')
+                    if diag['ambiguous']:
+                        self.log('注: 秒境界の1サンプルの曖昧さは周期優先・早い位置を採用')
+                except ValueError as exc:
+                    self.log(f'到達時刻方式で確定できず: {exc}')
+                    self.log('従来のレジスタ周期比較方式で再判定')
+                    try:
+                        data = make_loop(*versions)
+                        self.log('ループ判定: 従来方式')
+                    except ValueError as exc:
+                        self.log(f'従来方式で確定できず: {exc}')
+                        self.log('発音状態によるループ推定（実験的）')
+                        try:
+                            from vgm_state_loop import make_loop_state
+                        except ImportError as exc:
+                            raise ValueError('発音状態解析には NumPy が必要です: py -3 -m pip install numpy') from exc
+                        data, diag = make_loop_state(versions[-1])
+                        self.log(f"ループ開始: {diag['begin']/RATE:.4f}秒 / 周期: {diag['period']/RATE:.4f}秒")
+                        self.log(f"正規化スコア: {diag['score']:.4f} / 解析時間: {diag['elapsed']:.2f}秒")
+            self.log('無限リピート: VGMループ情報を設定（フェードなし）')
+            self.log(f'ループ周期: {struct.unpack_from("<I", data, 0x20)[0]/RATE:.3f}秒')
+            return data
+        cap = seconds + FADE_SECONDS if do_fade else seconds
+        with tempfile.TemporaryDirectory(prefix='msonix_') as tmp:
+            ref = pathlib.Path(tmp) / 'loop_reference.vgm'
+            self.log(f'MGS変換: {source.name} / 最大{seconds}秒 / {loops}ループ')
+            data, ref_samples = self._convert(converter, source, ref, cap, loops=loops)
+            stop_samples = min(seconds * RATE, ref_samples)
+            if ref_samples < seconds * RATE:
+                self.log(f'ループ回数／曲終了を優先: {ref_samples/RATE:.2f}秒')
+            else:
+                self.log(f'秒数上限を優先: {seconds}秒')
+            if not do_fade:
+                return data
+            # If the Nth loop came before the time limit, render more without
+            # the -l limit: the fade must begin AFTER the last complete loop.
+            if ref_samples < (seconds + FADE_SECONDS) * RATE:
+                full = pathlib.Path(tmp) / 'full_fade_source.vgm'
+                extra_seconds = math.ceil(stop_samples / RATE) + FADE_SECONDS + 1
+                data, _ = self._convert(converter, source, full, extra_seconds)
+            self.log(f'フェードアウト: {stop_samples/RATE:.2f}秒から10秒（VGMに焼き込み）')
+            # fade_vgm supports sample-accurate start; SCC has squared decay.
+            return fade_vgm(data, stop_samples / RATE, FADE_SECONDS)
+
+    def upload_file(self, port, source, name, seconds, loops, converter_name, do_fade, temporary=False):
+        if source.suffix.lower() == '.mgs':
+            data = self.convert_mgs(source, seconds, loops, converter_name, do_fade)
+            if data is None: return
+        else:
+            data = source.read_bytes()
+            if source.suffix.lower() == '.vgz':
+                data = gzip.decompress(data)
+            if do_fade:
+                self.log('VGM/VGZ持ち込みファイルはフェード加工の対象外です')
+        # Scan the final stream, after loop construction or baked fade.
+        # Older/external unsupported streams are left unchanged rather than guessed.
+        from vgm_chips import optimize_chips
+        try:
+            data, disabled = optimize_chips(data)
+            self.log('未使用音源: ' + (' / '.join(disabled) + '（演算省略）' if disabled else 'なし'))
+        except ValueError as exc:
+            self.log(f'音源最適化をスキップ: {exc}')
+        if source.suffix.lower() == '.mgs':
+            data = add_mgs_tag(data, source)
+        samples, loop_marker, loop_samples = inspect_vgm(data)
+        self.log(f'VGM {len(data):,} bytes / {samples/RATE:.1f}秒 / loop={loop_marker}')
+        if loop_marker is None and not do_fade:
+            self.log('ループマーカーなし: ファイル終端で停止します')
+        data = gzip.compress(data, compresslevel=6, mtime=0)
+        self.log(f'VGZ {len(data):,} bytes')
+        crc = zlib.crc32(data) & 0xffffffff
+        ser = self.get_session(port)
+        info = self.command(ser, 'STATUS', 'OK STATUS')
+        if any('playing=1' in line for line in info):
+            self.upload_approved = False
+            self.upload_confirmation.clear()     # Before enqueueing dialog: no race.
+            self.events.put(('confirm_upload', None))
+            if not self.upload_confirmation.wait(timeout=120) or not self.upload_approved:
+                self.log('転送キャンセル')
+                return
+            self.command(ser, 'STOP', 'OK STOP')
+            self.events.put(('active', None))
+        self.cleanup_temp(port, ser)
+
+        ack = any('putack=1024' in line.split() for line in info)
+        self.log('転送方式: ACK 1024 bytes' if ack else '転送方式: 従来互換')
+        self.diagnose_upload(name, data, crc)
+        self.transfer_data(ser, name, data, crc, ack)
+        self.log(f'転送完了: {name}')
+        self.events.put(('gd3',(ser,{name: {}},False)))
+        if temporary:
+            self.temp_title = source.name
+            self.temp_source = source
+            self.temporary = (port, name)
+        self.events.put(('meta', (name, {'total': samples/RATE, 'loop': loop_samples/RATE if loop_marker else 0})))
+
+        self.finish_upload(port, ser, name)
+
+    def finish_upload(self, port, ser, name):
+        # 一覧・タグ取得を停止中に完了させ、再生中のLISTによる音切れを防ぐ。
+        try:
+            self.list_remote(port, strict=True)
+        except Exception as exc:
+            self.log(f'転送完了／一覧取得失敗: {exc}（自動再生中止）')
+            self.events.put(('error', f'転送完了／一覧取得失敗: {exc}（自動再生中止）'))
+            return
+        try:
+            self.command(ser, 'SELECT ' + name, 'OK SELECT PLAY', timeout=90)
+            self.log(f'自動再生開始: {name}')
+            self.events.put(('active', name))
+        except Exception as exc:
+            self.log(f'転送は完了しましたが、自動再生できません: {exc}')
+            self.events.put(('error', f'転送完了／自動再生失敗: {exc}'))
+
+    def diagnose_upload(self, name, data, crc):
+        # 暫定診断: 実際に送信する圧縮済みデータをそのまま保存する。
+        base = pathlib.Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent
+        target = base / name
+        try:
+            target.write_bytes(data)
+            self.log(f'[GD3診断] 保存: {target} / {len(data)} bytes / CRC32={crc:08x}')
+        except OSError as exc:
+            self.log(f'[GD3診断] 保存失敗: {exc}')
+        # 診断失敗でも従来の転送を妨げない。
+        try:
+            raw = gzip.decompress(data)
+            rel = struct.unpack_from('<I', raw, 0x14)[0]
+            eof = struct.unpack_from('<I', raw, 4)[0] + 4
+            self.log(f'[GD3診断] VGM={len(raw)} bytes / EOF={eof} / GD3相対位置=0x{rel:X}')
+            if rel:
+                off = rel + 0x14
+                magic, version, size = struct.unpack_from('<4sII', raw, off)
+                self.log(f'[GD3診断] 絶対位置=0x{off:X} / magic={magic!r} / version=0x{version:X} / payload={size} bytes')
+            tag = read_tag(raw)
+            self.log('[GD3診断] ' + (json.dumps(tag, ensure_ascii=False) if tag else 'タグなし'))
+        except Exception as exc:
+            self.log(f'[GD3診断] 読み直し失敗: {exc}')
+
+    def transfer_data(self, ser, name, data, crc, ack):
+        # STATUSで明示された場合だけ新方式を使う。RP2350は従来方式。
+        verb = 'PUTACK' if ack else 'PUT'
+        self.command(ser, f'{verb} {name} {len(data)} {crc:08x}',
+                     'READY ACK 1024' if ack else 'READY', timeout=15)
+        chunk = 1024 if ack else 512
+        for off in range(0, len(data), chunk):
+            block = data[off:off+chunk]
+            if ser.serial.write(block) != len(block):
+                raise RuntimeError('シリアル送信サイズ不一致')
+            end = off + len(block)
+            if ack and end < len(data):
+                self.wait_upload_reply(ser, f'ACK {end}', 35)
+            if off % (64 * 1024) < chunk or end == len(data):
+                self.events.put(('status', f'転送中 {end:,}/{len(data):,} bytes'))
+        ser.serial.flush()
+        self.wait_upload_reply(ser, 'OK SAVED', 90)
+
+    @staticmethod
+    def wait_upload_reply(ser, expected, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            line = ser.next_response(max(0.05, deadline-time.monotonic()))
+            if line.startswith('ERR'):
+                raise RuntimeError(line)
+            if line == expected:
+                return
+            if line.startswith(('ACK ', 'OK SAVED')):
+                raise RuntimeError(f'転送応答不一致: {line} / expected {expected}')
+        raise RuntimeError(f'転送応答タイムアウト: {expected}')
+
+    def close(self):
+        if self.temporary and not messagebox.askyesno('一時再生', '一時ファイルが残ります。終了しますか？（停止で削除できます）'):
+            return
+        self.monitor_event.clear()
+        if self.session:
+            if self.session.playinfo_supported and not self.busy:
+                try: self.session.serial.write(b'PLAYINFO OFF\n')
+                except Exception: pass
+            self.session.close()
+            self.session = None
+        self.root.destroy()
+
+
+if __name__ == '__main__':
+    root = tk.Tk()
+    App(root)
+    root.mainloop()

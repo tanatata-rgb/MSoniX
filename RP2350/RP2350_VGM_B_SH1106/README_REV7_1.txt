@@ -1,0 +1,1 @@
+Rev7.1: 128 tracks; DEBUG ON/OFF, DEBUG 1/5/10 (default OFF, 5s); PLAYINFO ON [100..5000 ms]/OFF (default OFF, 200ms). STATUS playinfo=1. Existing gzip checkpoint and audio rendering retained. Hardware compile/test pending.

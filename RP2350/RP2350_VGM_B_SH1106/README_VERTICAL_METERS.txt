@@ -1,0 +1,1 @@
+17ch vertical OLED meters with 1-second peak hold. Bottom 23px y=41..63. FM9 / PSG3 / SCC5. Core1 only. 5Hz refresh. Unverified on hardware.\n

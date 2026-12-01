@@ -1,0 +1,1 @@
+BT-Lite04C: 04Bベースの起動診断版。再生開始後3秒以上待って STARTDIAG を送信。DEBUG OFF可。次の選曲で上書き。ready/prime/first_underは選曲処理開始からのus。scan/writeは個別所要時間。STARTBINSは準備完了後100msごとのコールバック後の最小モノPCMバイト数、-は未観測。max_render256は256サンプル単位。alloc_deltaは観測中の確保失敗増分。固定領域のみ。再生制御は変更なし。Arduino実機コンパイル未確認。

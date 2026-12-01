@@ -1,0 +1,5 @@
+Base: RP2040_VGM_HQ4_unrolled_mask.zip (SCC HQ4 preserved)
+A: OPLL rateconv_get dot-product unrolled by 4; identical arithmetic order and integer coefficients.
+B: A + PSG 3-channel loop unroll hint + avoid VGM command parser call while waiting.
+I2S: unchanged. Existing Arduino-Pico I2S uses DMA; altering this without profiling risks glitches.
+NOT compiled or hardware verified. Compare render64_us, max64_us, total_under, audio.
