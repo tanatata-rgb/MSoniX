@@ -1,3 +1,4 @@
+# Rev.7以前のプレイヤー専用CLI（Rev.8通信に未対応）。Managerは変換補助関数のみ使用。
 #!/usr/bin/env python3
 """2350VGM: convert MGS to VGM with external kss2vgm, then USB CDC upload.
 Requires: pip install pyserial. Converter is separately installed by user.

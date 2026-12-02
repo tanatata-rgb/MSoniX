@@ -7,6 +7,9 @@
 #include <U8g2lib.h>
 #include <Preferences.h>
 #include "bt_setup.h"
+#include "rev8_wire.h"
+#include "volume_control.h"
+Rev8Reply reply;
 #include <esp_partition.h>
 #include <esp_log.h>
 #include <esp_bt.h>
@@ -20,8 +23,22 @@
 #include "emu2413.h"
 #include "emu2149.h"
 #include "emu2212.h"
+#include "scc_vgm.h"
 constexpr uint32_t RATE=44100, BLOCK=256, CAP=16384;
-BluetoothA2DPSource a2dp;
+// 出力バックエンドの起動境界。I2S実装・GPIO追加は将来、A2DPと排他。
+class A2DPOutput {
+ BluetoothA2DPSource device;
+public:
+ template<class StateCallback,class AudioCallback>
+ void begin(const char* name,StateCallback state,AudioCallback audio){
+  device.set_on_audio_state_changed(state);device.set_local_name("MSoniX-ESP32");device.set_data_callback_in_frames(audio);device.start(name);
+ }
+ bool connected(){return device.is_connected();}
+ // 現行の送信待ち・リング構造を維持。将来のI2Sは別バックエンドで実装する。
+ static size_t submit(StreamBufferHandle_t queue,const uint8_t* pcm,size_t n,TickType_t wait){return xStreamBufferSend(queue,pcm,n,wait);}
+};
+using AudioOutput=A2DPOutput;
+static AudioOutput audioOutput;
 // 07A：起動時だけNVSから接続先名を読む。未設定時は05Bと同じ名前。
 // A2DPライブラリに渡す文字列は起動後も保持する。
 static char btBootName[97]="400-SP069";
@@ -33,12 +50,13 @@ static void loadBtBootName(){
   if(n>1 && n<=sizeof(saved) && saved[0]) memcpy(btBootName,saved,n);
   p.end();
  }
- Serial.printf("BTBOOT name=%s\n",btBootName);
+ reply.printf("BTBOOT name=%s\n",btBootName);
 }
 StreamBufferHandle_t ring;
 OPLL *fm; PSG *psg; SCC *scc;
 portMUX_TYPE mux=portMUX_INITIALIZER_UNLOCKED;
 uint32_t under=0, missing=0, bufferMin=CAP;
+static bool bufferObserved=false; // muxで保護
 // LOLIN32内蔵LED（GPIO5、LOW点灯）。別基板では変更可能。
 #ifndef MSONIX_UNDER_LED_PIN
 #define MSONIX_UNDER_LED_PIN 5
@@ -102,7 +120,14 @@ String activePath;
 std::atomic<bool> playing{false}, endEvent{false};
 uint8_t repeatMode=2;
 // 07N: 本体操作専用のマスター音量。99は07Mと同じ等倍、起動時は99。
-static std::atomic<uint32_t> masterVolume{99};
+static VolumeController masterVolume;
+static uint32_t trackGen=0, genCounter=0, selectedSize=0;
+static std::atomic<bool> rhythmNow{false};
+static uint16_t pseq=0;
+static void diagReset();
+static void cancelDebugOutput();
+static void sendTrack();
+static void sendPlayInfo();
 // 17CHの実効ミュート。loopが更新、renderTaskがブロック境界で取得。
 static std::atomic<uint32_t> partMute{0};
 // -1: 通常、0: フェード完了（無音維持）、正: BTへ渡す残りサンプル数。
@@ -116,14 +141,7 @@ void initNotes(){
  PSG_setVolumeMode(psg,2); SCC_set_quality(scc,4);
 }
 void sccWrite(uint8_t p,uint8_t a,uint8_t v){
- switch(p){
- case 0: SCC_writeReg(scc,a,v);break;
- case 1: if(a<10) SCC_writeReg(scc,0xc0+a,v);break;
- case 2: if(a<5) SCC_writeReg(scc,0xd0+a,v);break;
- case 3: SCC_writeReg(scc,0xe1,v);break;
- case 4: SCC_writeReg(scc,0xe2,v);break;
- case 5: if(a<32) SCC_writeReg(scc,0x80+a,v);break;
- }
+ vgmSccWrite(scc,p,a,v);
 }
 struct GzipState {
  uzlib_uncomp dec;
@@ -181,7 +199,7 @@ static uint32_t diagHeap=0,diagLargest=0,diagSize=0,diagOut=0,diagIn=0,diagRemai
 static int diagStatus=0;
 static bool vgzFail(const char *stage){vgzStage=stage;return false;}
 static void vgzInfo(){
- Serial.printf("VGZ stage=%s need=%u heap=%u largest=%u file=%u flags=%02x expected=%u status=%d out=%u in=%u remaining=%u magic=%08lx crc=%08lx expected_crc=%08lx\n",vgzStage,(unsigned)sizeof(GzipState),(unsigned)diagHeap,(unsigned)diagLargest,(unsigned)diagSize,(unsigned)diagFlags,(unsigned)diagExpected,diagStatus,(unsigned)diagOut,(unsigned)diagIn,(unsigned)diagRemain,(unsigned long)diagMagic,(unsigned long)diagCRC,(unsigned long)diagExpectedCRC);
+ reply.printf("VGZ stage=%s need=%u heap=%u largest=%u file=%u flags=%02x expected=%u status=%d out=%u in=%u remaining=%u magic=%08lx crc=%08lx expected_crc=%08lx\n",vgzStage,(unsigned)sizeof(GzipState),(unsigned)diagHeap,(unsigned)diagLargest,(unsigned)diagSize,(unsigned)diagFlags,(unsigned)diagExpected,diagStatus,(unsigned)diagOut,(unsigned)diagIn,(unsigned)diagRemain,(unsigned long)diagMagic,(unsigned long)diagCRC,(unsigned long)diagExpectedCRC);
 }
 // gzipヘッダと末尾は従来通り自前で検証。uzlibには生DEFLATEを渡す。
 static uint32_t crcUpdate(uint32_t crc,const void *data,unsigned n){return ~uzlib_crc32(data,n,~crc);}
@@ -250,7 +268,7 @@ uint32_t loopPosition=0;
 static uint32_t panelTotalSamples=0,panelLoopSamples=0;
 static uint32_t telemetryLoops=0; // 再生タスク専用: 実際のループ復帰回数
 bool startTrack(const String &path){
- closeTrack();telemetryLoops=0;endEvent.store(false);errorOffset.store(0);finished.store(false);played.store(0);
+ closeTrack();rhythmNow.store(false);telemetryLoops=0;endEvent.store(false);errorOffset.store(0);finished.store(false);played.store(0);
  if(!openTrackPath(path.c_str())){closeTrack();return false;}
  diagMagic=le32(0);if(diagMagic!=0x206d6756){vgzStage="VGM_MAGIC";closeTrack();return false;}
  uint32_t off=le32(0x34);pos=off?0x34+off:0x40;uint32_t lp=le32(0x1c);loopPosition=lp?0x1c+lp:0;loopRaw=lp;
@@ -258,6 +276,11 @@ bool startTrack(const String &path){
  panelTotalSamples=le32(0x18);panelLoopSamples=loopPosition?le32(0x20):0;
  if(panelLoopSamples>panelTotalSamples)panelLoopSamples=0;
  if(done||pos>=trackSize){vgzStage="VGM_OFFSET";closeTrack();return false;}
+ // ヘッダーが短い旧VGMでは演奏データをSCCフラグと誤認しない。
+ const uint32_t version=le32(8);
+ const uint32_t sccClock=vgmSccHasClock(version,pos,trackSize)?le32(0x9c):0;
+ if(done){vgzStage="VGM_HEADER";closeTrack();return false;}
+
  // 再生開始前に先読みして保存。演奏中はFlashへの書き込みなし。
  if(streaming && loopPosition){
   uint32_t t=micros();at(loopPosition);loopScanUs=micros()-t;
@@ -265,7 +288,7 @@ bool startTrack(const String &path){
   errorOffset.store(0);
   if(!openTrackPath(path.c_str())){closeTrack();return false;}
  }
- vgzStage="OK";initNotes();waitSamples=songFrames=0;useFM=usePSG=useSCC=false;activePath=path;playing.store(true);return true;
+ vgzStage="OK";initNotes();vgmSccInitMode(scc,sccClock);waitSamples=songFrames=0;useFM=usePSG=useSCC=false;activePath=path;playing.store(true);return true;
 }
 
 // VGMの待ち時間を44.1kHzのサンプル単位で処理する。
@@ -320,6 +343,8 @@ void commands(){
 std::atomic<bool> meters{true};
 struct Stats { uint64_t work=0; uint32_t blocks=0,maxUs=0,miss=0,peak=0,clip=0,resetMax=0,sendMax=0,ch[17]={}; };
 Stats published;
+static std::atomic<bool> diagCollect{false};
+static std::atomic<uint32_t> diagToken{0};
 // DEBUGとは独立したピーク集計。muxで保護し、動的確保は行わない。
 static std::atomic<bool> telemetryEnabled{false};
 static uint32_t telemetryPeak[17]={}, telemetryLoopSnapshot=0, telemetryFrames=0;
@@ -332,7 +357,7 @@ static void panelRefreshList();
 static void panelBusy(bool uploading);
 static void panelInfo();
 static void panelCancelFade();
-static uint32_t telemetryPeriod=100, telemetryLast=0;
+static uint32_t telemetryPeriod=200, telemetryLast=0;
 // 応答直後は通知を控え、連続コマンドを優先する。
 static uint32_t telemetryCommandEnd=0;
 static constexpr uint32_t TELEMETRY_COMMAND_GUARD_MS=100;
@@ -389,7 +414,7 @@ int32_t getAudio(Frame* frames,int32_t count){
  audioBytes.fetch_add(samples*sizeof(Frame)); // 従来と同じステレオ換算
  if(primed){
   uint32_t remain=xStreamBufferBytesAvailable(ring);
-  portENTER_CRITICAL(&mux);if(remain<bufferMin)bufferMin=remain;
+  portENTER_CRITICAL(&mux);if(diagCollect.load()){bufferObserved=true;if(remain<bufferMin)bufferMin=remain;}
   if(samples<size_t(count)){under++;missing+=size_t(count)-samples;}
   uint32_t now=micros();
   if(traceLive(now) && trace.ready){
@@ -409,7 +434,7 @@ int32_t getAudio(Frame* frames,int32_t count){
 }
 void renderTask(void*){
  int16_t pcm[BLOCK]; Stats local;
- int32_t gainQ15=32768; // renderTaskのみ。99のとき07Mと同一PCM。
+ PCMVolume pcmVolume; pcmVolume.reset(masterVolume.load());
  for(;;){
   int req=request.exchange(0);
   if(req){
@@ -418,6 +443,7 @@ void renderTask(void*){
    xSemaphoreTake(stateLock,portMAX_DELAY);
    portENTER_CRITICAL(&ringMux);xStreamBufferReset(ring);portEXIT_CRITICAL(&ringMux);
    if(req==1){
+    pcmVolume.reset(masterVolume.load()); // 停止中の設定変更も次曲の先頭から反映
     traceBegin(allocFails.load());requestOK=startTrack(requestPath);
     portENTER_CRITICAL(&mux);startPrepUs=micros()-trace.t0;portEXIT_CRITICAL(&mux);
     // switching=true のままなので getAudio は無音を返す。
@@ -440,9 +466,10 @@ void renderTask(void*){
   xSemaphoreTake(stateLock,portMAX_DELAY);
   if(!playing.load() || switching.load()) {xSemaphoreGive(stateLock);vTaskDelay(pdMS_TO_TICKS(10)>0?pdMS_TO_TICKS(10):1);continue;}
   renderStage.store(2);
+  const bool collect=diagCollect.load();const uint32_t token=diagToken.load();
   uint32_t start=micros();
   // 音量目標はブロックごとに取得。音源出力3本はint16なのでQ15乗算は32bitで安全。
-  const int32_t targetGain=int32_t(masterVolume.load()*32768u/99u);
+  const int32_t targetGain=PCMVolume::target(masterVolume.load());
   const uint32_t mute=partMute.load();
   if(fm) fm->output_mute=(mute&511u)|((mute&64u)<<3)|((mute&128u)<<3)|((mute&128u)<<4)|((mute&256u)<<4)|((mute&256u)<<5);
   if(psg) psg->output_mute=(mute>>9)&7u;
@@ -478,13 +505,12 @@ void renderTask(void*){
    if(!done){if(waitSamples)--waitSamples;++songFrames;}
    int32_t v=(f+p+s)/2;
    // 約10msの平滑化。端数をゼロ方向に残さず、音量0/99へ確実に到達させる。
-   const int32_t diff=targetGain-gainQ15;
-   if(diff)gainQ15+=(diff>0?(diff+440):(diff-440))/441;
-   if(gainQ15!=32768)v=(v*gainQ15)>>15;
+   v=pcmVolume.apply(v,targetGain);
    uint32_t a=absval(v);if(a>local.peak)local.peak=a;
    if(v>32767){v=32767;local.clip++;}if(v< -32768){v=-32768;local.clip++;}
    pcm[i]=int16_t(v);
   }
+  rhythmNow.store(useFM && fm->rhythm_mode);
   played.store(songFrames);finished.store(done);
   if(done && playing.load()){closeTrack();endEvent.store(true);}
   xSemaphoreGive(stateLock);
@@ -493,7 +519,7 @@ void renderTask(void*){
   uint32_t t=micros();size_t sent=0;
   renderStage.store(3);
   while(sent<sizeof(pcm) && !switching.load()){
-   size_t n=xStreamBufferSend(ring,(uint8_t*)pcm+sent,sizeof(pcm)-sent,pdMS_TO_TICKS(10));
+   size_t n=audioOutput.submit(ring,(uint8_t*)pcm+sent,sizeof(pcm)-sent,pdMS_TO_TICKS(10));
    if(!n)sendTimeouts.fetch_add(1);
    sent+=n;
   }
@@ -505,12 +531,12 @@ void renderTask(void*){
    if(local.sendMax>trace.maxSend)trace.maxSend=local.sendMax;
    trace.allocEnd=allocFails.load();
   }
-  published.work+=local.work;published.blocks++;published.miss+=local.miss;published.clip+=local.clip;
-  if(local.maxUs>published.maxUs)published.maxUs=local.maxUs;
-  if(local.peak>published.peak)published.peak=local.peak;
-  if(local.resetMax>published.resetMax)published.resetMax=local.resetMax;
-  if(local.sendMax>published.sendMax)published.sendMax=local.sendMax;
-  for(int c=0;c<17;c++)if(local.ch[c]>published.ch[c])published.ch[c]=local.ch[c];
+  // 区間切替を跨いだブロックは統計へ混ぜない。ピークメーターは従来通り。
+  if(collect && diagCollect.load() && token==diagToken.load()){
+   published.work+=local.work;published.blocks++;published.miss+=local.miss;published.clip+=local.clip;
+   if(local.maxUs>published.maxUs)published.maxUs=local.maxUs;
+   if(local.peak>published.peak)published.peak=local.peak;
+  }
   if(panelEnabled.load())for(int c=0;c<17;c++){
    // RP2350と同じ表示ゲイン。既存の間引き済みピークを再利用。
    uint32_t v=local.ch[c]>>(c<9?6:7);if(v>31)v=31;
@@ -531,16 +557,28 @@ static_assert(UPLOAD_CHUNK <= WORK_BYTES, "PUTACK buffer too small");
 static size_t uploadFill=0;
 static bool uploadAck=false;
 File uploadFile;bool receiving=false;uint8_t *uploadStage=nullptr; uint32_t uploadSize=0;
-uint32_t uploadRemaining=0,expectedCRC=0,uploadCRC=0,lastRx=0;String uploadPath,line;
+uint32_t uploadRemaining=0,expectedCRC=0,uploadCRC=0,lastRx=0;String uploadPath;
+static Rev8Input inputLine;
+static bool uploadQuarantine=false;
 bool safeName(const char *n){size_t l=strlen(n);if(l<5||l>55||n[0]=='.')return false;for(size_t i=0;i<l;i++){char c=n[i];if(!isalnum((unsigned char)c)&&c!='_'&&c!='-'&&c!='.')return false;}return !strcasecmp(n+l-4,".vgm")||!strcasecmp(n+l-4,".vgz");}
 // 音源と展開器の変更は再生タスクに集約する。
 static bool requestTrack(int op,const String &path){
  // 07N5: 再生開始前の停止中にのみ一覧を準備する。
- if(op==1 && !playing.load())panelRefreshList();
+ cancelDebugOutput();
+ uint32_t next=0;
+ if(op==1){
+  if(!playing.load()){if(!masterVolume.saveIfChanged())Serial.println("VOLUME_SAVE_ERROR");panelRefreshList();}
+  if(++genCounter==0)++genCounter;next=genCounter;
+ }
+
  requestPath=path;switching.store(true);
  // USB等からの即時停止・切替は従来優先。保留中の本体フェードを破棄。
  panelCancelFade();request.store(op);
- xSemaphoreTake(requestDone,portMAX_DELAY);panelTrackResult(op,requestOK);return requestOK;
+ xSemaphoreTake(requestDone,portMAX_DELAY);panelTrackResult(op,requestOK);
+ if(op==1 && requestOK){trackGen=next;selectedSize=diagSize;}
+ diagReset();
+ if(op==1 && requestOK)sendTrack();
+ return requestOK;
 }
 void stopTrack(){requestTrack(2,String());}
 // 07D: 楽曲情報は隠しファイルに保存。再生用の展開領域を停止中だけ借りる。
@@ -610,95 +648,124 @@ static bool gd3Build(const String &p){
 static void gd3Send(const String &p,const char *prefix){
  String cache=gd3Path(p);
  if(!LittleFS.exists(cache))gd3Build(p);
- File f=LittleFS.open(cache,"r");Serial.print(prefix);Serial.print(' ');
- if(f){uint8_t b[256];while(f.available()){size_t n=f.read(b,sizeof(b));if(!n)break;Serial.write(b,n);}f.close();Serial.println();}
- else Serial.printf("{\"file\":\"%s\",\"status\":\"error\"}\n",p.c_str()+1);
+ File f=LittleFS.open(cache,"r");reply.print(prefix);reply.print(' ');
+ if(f){uint8_t b[256];while(f.available()){size_t n=f.read(b,sizeof(b));if(!n)break;reply.write(b,n);}f.close();reply.println();}
+ else reply.printf("{\"file\":\"%s\",\"status\":\"error\"}\n",p.c_str()+1);
 }
 static void gd3List(){
- if(!fsOK){Serial.println("ERR FS");return;}
- if(playing.load()){Serial.println("ERR GD3LIST PLAYING");return;}
- File root=LittleFS.open("/");if(!root){Serial.println("ERR GD3LIST OPEN");return;}
+ if(!fsOK){reply.println("ERR GD3LIST FS");return;}
+ if(playing.load()){reply.println("ERR GD3LIST BUSY");return;}
+ File root=LittleFS.open("/");if(!root){reply.println("ERR GD3LIST OPEN");return;}
  for(File f=root.openNextFile();f;f=root.openNextFile()){
   String n=f.name();if(n.startsWith("/"))n.remove(0,1);bool valid=!f.isDirectory()&&safeName(n.c_str());f.close();
   if(valid){gd3Send("/"+n,"GD3");delay(1);}
  }
- root.close();Serial.println("OK GD3LIST");
+ root.close();reply.println("OK GD3LIST");
 }
 // 曲切替時だけタグを送信。解析とUART送信は再生開始前に完了する。
-bool selectTrack(const String &p){String path=p;stopTrack();panelBusy(false);gd3Send(path,"GD3PLAY");return requestTrack(1,path);}
-void listFiles(){if(!fsOK){Serial.println("ERR FS");return;}Serial.printf("FS total=%u used=%u\n",(unsigned)LittleFS.totalBytes(),(unsigned)LittleFS.usedBytes());File root=LittleFS.open("/");for(File f=root.openNextFile();f;f=root.openNextFile()){String n=f.name();if(n.startsWith("/"))n.remove(0,1);if(!f.isDirectory()&&safeName(n.c_str()))Serial.printf("FILE %s %u\n",n.c_str(),(unsigned)f.size());f.close();}Serial.println("OK LIST");}
+bool selectTrack(const String &p){String path=p;stopTrack();panelBusy(false);char prefix[32];uint32_t next=genCounter+1;if(!next)next=1;
+ snprintf(prefix,sizeof(prefix),"GD3PLAY %08lX",(unsigned long)next);
+ char tag[7];memcpy(tag,reply.tag(),7);reply.clear();gd3Send(path,prefix);if(tag[0])reply.set(tag);
+ return requestTrack(1,path);}
+void listFiles(){if(!fsOK){reply.println("ERR LIST FS");return;}reply.printf("FS total=%u used=%u\n",(unsigned)LittleFS.totalBytes(),(unsigned)LittleFS.usedBytes());File root=LittleFS.open("/");for(File f=root.openNextFile();f;f=root.openNextFile()){String n=f.name();if(n.startsWith("/"))n.remove(0,1);if(!f.isDirectory()&&safeName(n.c_str()))reply.printf("FILE %s %u\n",n.c_str(),(unsigned)f.size());f.close();}reply.println("OK LIST");}
 // Huge APP のデータ領域を明示してマウントする。
 constexpr char FS_LABEL[]="spiffs";
 bool debugLogs=false;
 uint32_t debugPeriod=5000, debugLast=0, debugDropped=0;
-// 診断専用の固定領域。UARTの空き分だけ小刻みに送る。
 static char debugText[768];
-static size_t debugLen=0, debugPos=0;
+static size_t debugLen=0,debugPos=0;
+static uint32_t diagEpoch=0,diagN=0,diagUnder=0,diagMissing=0,diagUnderTotal=0;
+static uint32_t heapMin=0;
+static void diagReset(){
+ portENTER_CRITICAL(&mux);++diagToken;published=Stats{};diagUnder=under;diagMissing=missing;bufferMin=CAP;bufferObserved=false;portEXIT_CRITICAL(&mux);
+ debugLast=millis();++diagEpoch;diagN=0;diagUnderTotal=0;heapMin=0;
+}
+// 送信開始済みの行だけは完結する。残りの未送信行は捨てる。
 static void cancelDebugOutput(){
- if(debugPos<debugLen){
-  // 途中の行とコマンド応答が連結しないようにする。
-  if(debugPos && debugText[debugPos-1]!='\n') Serial.write((uint8_t)'\n');
-  ++debugDropped;
+ if(debugPos && debugPos<debugLen && debugText[debugPos-1]!='\n'){
+  size_t end=debugPos;while(end<debugLen && debugText[end]!='\n')++end;
+  if(end<debugLen)++end;
+  Serial.write((const uint8_t*)debugText+debugPos,end-debugPos);
  }
+ if(debugPos<debugLen)++debugDropped;
  debugLen=debugPos=0;
 }
+static bool txPartial(){return debugPos && debugPos<debugLen && debugText[debugPos-1]!='\n';}
 static void pumpDebugOutput(){
- if(!debugLogs || receiving || Serial.available() || debugPos>=debugLen)return;
- int room=Serial.availableForWrite(); if(room<=0)return;
- size_t n=debugLen-debugPos; if(n>(size_t)room)n=room; if(n>32)n=32;
+ if(receiving || debugPos>=debugLen)return;
+ // 入力優先。ただし開始済みの行を最後まで非ブロッキングで送り切る。
+ const bool partial=txPartial();if(Serial.available()&&!partial)return;
+ int room=Serial.availableForWrite();if(room<=0)return;
+ size_t n=debugLen-debugPos;if(n>(size_t)room)n=room;if(n>32)n=32;
+ for(size_t i=0;i<n;i++)if(debugText[debugPos+i]=='\n'){n=i+1;break;}
  debugPos+=Serial.write((const uint8_t*)debugText+debugPos,n);
 }
-
-// 1行を一括送信できる場合だけ出力。DEBUGの途中行や転送に割り込まない。
+static void getPartState(unsigned &base,unsigned &effective,unsigned &solo);
+static void sendTrack(){
+ char tag[7];memcpy(tag,reply.tag(),7);reply.clear();
+ Serial.printf("TRACK %08lX %s %lu\n",(unsigned long)trackGen,trackGen?activePath.c_str()+1:"-",(unsigned long)(trackGen?selectedSize:0));
+ if(tag[0])reply.set(tag);
+}
 static void pumpTelemetry(){
- if(!telemetryEnabled.load() || receiving || Serial.available() || line.length() || debugPos<debugLen)return;
- uint32_t now=millis();
- if(now-telemetryCommandEnd<TELEMETRY_COMMAND_GUARD_MS)return;
- if(now-telemetryLast<telemetryPeriod)return;
+ if(!telemetryEnabled.load() || receiving || Serial.available() || inputLine.len || inputLine.bad || debugPos<debugLen)return;
+ uint32_t now=millis();if(now-telemetryLast<telemetryPeriod)return;
  telemetryLast=now;
- char out[112];
- // 最大行長を先に確認し、送信待ちを避ける。
- if(Serial.availableForWrite()<(int)sizeof(out)-1)return;
- uint32_t peaks[17],frames,loops;
- bool running=playing.load() && !switching.load();
- portENTER_CRITICAL(&mux);
- memcpy(peaks,telemetryPeak,sizeof(peaks));memset(telemetryPeak,0,sizeof(telemetryPeak));
- frames=telemetryFrames;loops=telemetryLoopSnapshot;
- portEXIT_CRITICAL(&mux);
- if(!running || !meters.load())memset(peaks,0,sizeof(peaks));
- int n=snprintf(out,sizeof(out),"PLAYINFO %u %lu %lu ",running?1u:0u,
-  (unsigned long)(uint64_t(frames)*1000/RATE),(unsigned long)loops);
- if(n<0 || n+69>=(int)sizeof(out))return;
+ uint32_t peaks[17],frames,loops;bool running=playing.load() && !switching.load();
+ portENTER_CRITICAL(&mux);memcpy(peaks,telemetryPeak,sizeof(peaks));memset(telemetryPeak,0,sizeof(telemetryPeak));frames=telemetryFrames;loops=telemetryLoopSnapshot;portEXIT_CRITICAL(&mux);
+ bool valid=running && meters.load();if(!valid)memset(peaks,0,sizeof(peaks));
+ unsigned base,eff,solo;getPartState(base,eff,solo);
+ unsigned state=switching.load()?3:running?(fadeRemaining.load()>=0?2:1):errorOffset.load()?4:0;
+ unsigned flags=(trackGen?1:0)|(rhythmNow.load()&&running?2:0)|(valid?4:0)|(meters.load()?8:0);
+ int n=snprintf(debugText,sizeof(debugText),"P %04X %08lX %u %02X %08lX %08lX %02u %u %05X %05X %02u ",unsigned(++pseq),(unsigned long)trackGen,state,flags,(unsigned long)(uint64_t(frames)*1000/RATE),(unsigned long)loops,unsigned(masterVolume.load()),repeatMode==2?0u:repeatMode==0?1u:2u,base,eff,solo);
  const char hex[]="0123456789ABCDEF";
- for(unsigned c=0;c<17;c++){
-  uint32_t v=peaks[c]>65535u?65535u:peaks[c];
-  for(int shift=12;shift>=0;shift-=4)out[n++]=hex[(v>>shift)&15];
- }
- out[n++]='\n';Serial.write((const uint8_t*)out,n);
+ for(unsigned c=0;c<17;c++){uint32_t v=peaks[c]>65535u?65535u:peaks[c];for(int shift=12;shift>=0;shift-=4)debugText[n++]=hex[(v>>shift)&15];}
+ debugText[n++]='\n';debugPos=0;debugLen=n;
+}
+static void scheduleDiagnostics(){
+ if(!debugLogs || receiving || Serial.available() || inputLine.len || inputLine.bad || millis()-debugLast<debugPeriod || debugPos<debugLen)return;
+ uint32_t now=millis(),dt=now-debugLast;debugLast=now;
+ Stats s;uint32_t u,m,bmin;bool observed;portENTER_CRITICAL(&mux);s=published;published=Stats{};++diagToken;u=under;m=missing;bmin=bufferMin;observed=bufferObserved;bufferMin=CAP;bufferObserved=false;portEXIT_CRITICAL(&mux);
+ uint32_t dunder=u-diagUnder,dmissing=m-diagMissing;diagUnder=u;diagMissing=m;diagUnderTotal+=dunder;
+ unsigned heap=heap_caps_get_free_size(MALLOC_CAP_8BIT),largest=heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);if(!heapMin||heap<heapMin)heapMin=heap;
+ ++diagN;
+ char peakText[12]="NA",clipText[12]="NA",minText[12]="NA";
+ if(s.blocks){snprintf(peakText,sizeof(peakText),"%lu",(unsigned long)s.peak);snprintf(clipText,sizeof(clipText),"%lu",(unsigned long)s.clip);}
+ if(observed)snprintf(minText,sizeof(minText),"%lu",(unsigned long)bmin);
+ int n=snprintf(debugText,sizeof(debugText),
+ "D A ep=%lu n=%lu g=%lu dt_ms=%lu frames=256 blocks=%lu sum_us=%llu max_us=%lu miss=%lu peak_pre_fade=%s clip_pre_fade=%s\n"
+ "D B ep=%lu n=%lu g=%lu under=%lu under_total=%lu missing_frames=%lu buf_cfg=%u buf_now=%u buf_min=%s\n"
+ "D M ep=%lu n=%lu g=%lu heap_free=%u heap_largest=%u heap_min=%lu\n"
+ "D X ep=%lu n=%lu g=%lu bt_conn=%u alloc_fail_boot=%u send_timeout_boot=%u\n",
+ (unsigned long)diagEpoch,(unsigned long)diagN,(unsigned long)trackGen,(unsigned long)dt,(unsigned long)s.blocks,(unsigned long long)s.work,(unsigned long)s.maxUs,(unsigned long)s.miss,peakText,clipText,
+ (unsigned long)diagEpoch,(unsigned long)diagN,(unsigned long)trackGen,(unsigned long)dunder,(unsigned long)diagUnderTotal,(unsigned long)dmissing,(unsigned)CAP,(unsigned)xStreamBufferBytesAvailable(ring),minText,
+ (unsigned long)diagEpoch,(unsigned long)diagN,(unsigned long)trackGen,heap,largest,(unsigned long)heapMin,
+ (unsigned long)diagEpoch,(unsigned long)diagN,(unsigned long)trackGen,(unsigned)audioOutput.connected(),(unsigned)allocFails.load(),(unsigned)sendTimeouts.load());
+ debugPos=0;debugLen=n>0&&n<(int)sizeof(debugText)?n:0;
+ size_t row=0;for(size_t i=0;i<debugLen;i++){if(++row>192){debugLen=0;++debugDropped;break;}if(debugText[i]=='\n')row=0;}
 }
 
 void fsInfo(){
- Serial.printf("FLASH physical=%u heap=%u\n",(unsigned)ESP.getFlashChipSize(),(unsigned)ESP.getFreeHeap());
+ reply.printf("FLASH physical=%u heap=%u\n",(unsigned)ESP.getFlashChipSize(),(unsigned)ESP.getFreeHeap());
  esp_partition_iterator_t it=esp_partition_find(ESP_PARTITION_TYPE_ANY,ESP_PARTITION_SUBTYPE_ANY,nullptr);
  while(it){
   const esp_partition_t *p=esp_partition_get(it);
-  Serial.printf("PART label=%s type=0x%02x subtype=0x%02x address=0x%08lx size=%lu\n",p->label,(unsigned)p->type,(unsigned)p->subtype,(unsigned long)p->address,(unsigned long)p->size);
+  reply.printf("PART label=%s type=0x%02x subtype=0x%02x address=0x%08lx size=%lu\n",p->label,(unsigned)p->type,(unsigned)p->subtype,(unsigned long)p->address,(unsigned long)p->size);
   it=esp_partition_next(it);
  }
  const esp_partition_t *p=esp_partition_find_first(ESP_PARTITION_TYPE_DATA,ESP_PARTITION_SUBTYPE_ANY,FS_LABEL);
- Serial.printf("FS label=%s partition=%s mounted=%d\n",FS_LABEL,p?"FOUND":"MISSING",fsOK);
- if(fsOK)Serial.printf("FS total=%u used=%u\n",(unsigned)LittleFS.totalBytes(),(unsigned)LittleFS.usedBytes());
+ reply.printf("FS label=%s partition=%s mounted=%d\n",FS_LABEL,p?"FOUND":"MISSING",fsOK);
+ if(fsOK)reply.printf("FS total=%u used=%u\n",(unsigned)LittleFS.totalBytes(),(unsigned)LittleFS.usedBytes());
 }
 bool mountStorage(bool autoFormat){
  const esp_partition_t *p=esp_partition_find_first(ESP_PARTITION_TYPE_DATA,ESP_PARTITION_SUBTYPE_ANY,FS_LABEL);
- if(!p){Serial.println("ERR FS PARTITION MISSING");return false;}
+ if(!p){reply.println("FS ERROR PARTITION MISSING");return false;}
  LittleFS.end();
- if(LittleFS.begin(false,"/littlefs",10,FS_LABEL)){Serial.println("FS MOUNT OK");return true;}
- Serial.println("FS MOUNT FAILED");
+ if(LittleFS.begin(false,"/littlefs",10,FS_LABEL)){reply.println("FS MOUNT OK");return true;}
+ reply.println("FS MOUNT FAILED");
  if(!autoFormat)return false;
- Serial.println("FS AUTO FORMAT / MOUNT");
+ reply.println("FS AUTO FORMAT / MOUNT");
  bool ok=LittleFS.begin(true,"/littlefs",10,FS_LABEL);
- Serial.println(ok?"FS RECOVERY OK":"ERR FS RECOVERY FAILED");return ok;
+ reply.println(ok?"FS RECOVERY OK":"FS RECOVERY FAILED");return ok;
 }
 // 内部RAMの空き容量・最大連続領域・最低空き容量を測る。
 void btMemReport(const char *stage){
@@ -706,90 +773,107 @@ void btMemReport(const char *stage){
  const char *labels[]={"8BIT","INTERNAL","DMA"};
  for(int i=0;i<3;i++){
   multi_heap_info_t h; heap_caps_get_info(&h,caps[i]);
-  Serial.printf("MEM %s %s free=%u largest=%u min=%u\n",stage,labels[i],(unsigned)h.total_free_bytes,(unsigned)h.largest_free_block,(unsigned)h.minimum_free_bytes);
+  reply.printf("MEM %s %s free=%u largest=%u min=%u\n",stage,labels[i],(unsigned)h.total_free_bytes,(unsigned)h.largest_free_block,(unsigned)h.minimum_free_bytes);
  }
 }
-static bool partCommand(const String &cmd);
+static bool mngCommand(const char *cmd);
+static void panelDirty();
 void handleCommand(const String &cmd){
- if(partCommand(cmd))return;
- cancelDebugOutput();
- if(cmd=="MODE?"){Serial.println("MODE PLAYER\nOK MODE");return;}
+
  if(cmd=="BTSETUP"){
-  if(playing.load() || switching.load()){Serial.println("ERR PLAYING STOP FIRST");return;}
+  if(playing.load() || switching.load()){reply.println("ERR BTSETUP BUSY");return;}
   btEnterSetup();return;
  }
  // 実験用：停止中だけ次回起動時の接続先を保存し、再起動する。
  // 現在のBluetooth接続には一切手を加えない。
- if(cmd=="BTNAME?"){Serial.printf("BTNAME %s\nOK BTNAME\n",btBootName);return;}
+ if(cmd=="BTNAME?"){reply.printf("BTNAME %s\nOK BTNAME\n",btBootName);return;}
  if(cmd.startsWith("BTNAME ")){
-  if(playing.load() || switching.load()){Serial.println("ERR PLAYING STOP FIRST");return;}
+  if(playing.load() || switching.load()){reply.println("ERR BTNAME BUSY");return;}
   String target=cmd.substring(7);target.trim();
-  if(!target.length() || target.length()>=sizeof(btBootName)){Serial.println("ERR BTNAME LENGTH");return;}
+  if(!target.length() || target.length()>=sizeof(btBootName)){reply.println("ERR BTNAME LENGTH");return;}
   Preferences p;
-  if(!p.begin("msonix07",false)){Serial.println("ERR BTNAME NVS");return;}
+  if(!p.begin("msonix07",false)){reply.println("ERR BTNAME NVS");return;}
   size_t n=p.putString("name",target.c_str());p.end();
-  if(n!=target.length()){Serial.println("ERR BTNAME SAVE");return;}
-  Serial.println("OK BTNAME REBOOT");Serial.flush();ESP.restart();return;
+  if(n!=target.length()){reply.println("ERR BTNAME SAVE");return;}
+  reply.println("OK BTNAME REBOOT");Serial.flush();ESP.restart();return;
  }
  if(cmd=="PLAYINFO OFF"){
-  telemetryEnabled.store(false);clearTelemetry();Serial.println("OK PLAYINFO OFF");return;
+  telemetryEnabled.store(false);clearTelemetry();reply.println("OK PLAYINFO OFF");return;
  }
  if(cmd=="PLAYINFO ON" || cmd.startsWith("PLAYINFO ON ")){
-  unsigned period=100;char extra;
+  unsigned period=200;char extra;
   if(cmd!="PLAYINFO ON" && (sscanf(cmd.c_str()+12,"%u %c",&period,&extra)!=1 || period<100 || period>5000)){
-   Serial.println("ERR PLAYINFO PERIOD");return;
+   reply.println("ERR PLAYINFO PERIOD");return;
   }
   telemetryEnabled.store(false);clearTelemetry();telemetryPeriod=period;telemetryLast=millis();
-  telemetryEnabled.store(true);Serial.println("OK PLAYINFO ON");return;
+  telemetryEnabled.store(true);reply.println("OK PLAYINFO ON");return;
  }
  if(cmd=="STARTDIAG"){
   StartTrace d;uint32_t prep;portENTER_CRITICAL(&mux);traceLive(micros());d=trace;prep=startPrepUs;portEXIT_CRITICAL(&mux);
-  if(!d.valid){Serial.println("ERR STARTDIAG NO TRACK");return;}
-  if(d.active){Serial.println("ERR STARTDIAG BUSY");return;}
-  Serial.printf("STARTDIAG ready_us=%u scan_us=%u write_us=%u prime_us=%u first_under_us=%u under=%u missing=%u alloc_delta=%u\n",d.ready,d.scan,d.write,d.prime,d.firstUnder,d.underCount,d.missingCount,d.allocEnd-d.alloc0);
-  Serial.printf("STARTWAIT prep_us=%u settle_ms=%u\n",prep,(unsigned)MSONIX_START_SETTLE_MS);
-  Serial.printf("STARTPCM min=%u max_cb_gap_us=%u max_render256_us=%u max_send_us=%u callbacks=%u\n",d.minBytes,d.maxGap,d.maxRender,d.maxSend,d.samples);
-  Serial.print("STARTBINS");for(unsigned i=0;i<20;i++){Serial.print(' ');if(d.bins[i]>CAP)Serial.print('-');else Serial.print(d.bins[i]);}Serial.println();Serial.println("OK STARTDIAG");return;
+  if(!d.valid){reply.println("ERR STARTDIAG NO TRACK");return;}
+  if(d.active){reply.println("ERR STARTDIAG BUSY");return;}
+  reply.printf("STARTDIAG ready_us=%u scan_us=%u write_us=%u prime_us=%u first_under_us=%u under=%u missing=%u alloc_delta=%u\n",d.ready,d.scan,d.write,d.prime,d.firstUnder,d.underCount,d.missingCount,d.allocEnd-d.alloc0);
+  reply.printf("STARTWAIT prep_us=%u settle_ms=%u\n",prep,(unsigned)MSONIX_START_SETTLE_MS);
+  reply.printf("STARTPCM min=%u max_cb_gap_us=%u max_render256_us=%u max_send_us=%u callbacks=%u\n",d.minBytes,d.maxGap,d.maxRender,d.maxSend,d.samples);
+  reply.print("STARTBINS");for(unsigned i=0;i<20;i++){reply.print(' ');if(d.bins[i]>CAP)reply.print('-');else reply.print(d.bins[i]);}reply.println();reply.println("OK STARTDIAG");return;
  }
- if(cmd=="MEMINFO"){btMemReport("MANUAL");Serial.println("OK MEMINFO");return;}
+ if(cmd=="MEMINFO"){reply.printf("D M ep=%lu n=%lu g=%lu heap_free=%u heap_largest=%u heap_boot_min=%u\n",(unsigned long)diagEpoch,(unsigned long)diagN,(unsigned long)trackGen,(unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),(unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT));btMemReport("MANUAL");reply.println("OK MEMINFO");return;}
  if(cmd=="LOOPINFO"){
   xSemaphoreTake(stateLock,portMAX_DELAY);
-  Serial.printf("LOOP status=%s bytes=%u scan_us=%u write_us=%u restore_us=%u restore_max_us=%u hits=%u\n",loopStatus,(unsigned)loopBytes,(unsigned)loopScanUs,(unsigned)loopWriteUs,(unsigned)loopRestoreUs,(unsigned)loopRestoreMax,(unsigned)loopHits);
-  Serial.printf("LOOPDIAG streaming=%u playing=%u raw=%u target=%u pos=%u pass=%u calls=%u ends=%u fallback=%u fallback_us=%u error=%u\n",(unsigned)streaming,(unsigned)playing.load(),(unsigned)loopRaw,(unsigned)loopPosition,(unsigned)pos,(unsigned)loopPass,(unsigned)loopCalls,(unsigned)loopEnd,(unsigned)loopFallback,(unsigned)loopFallbackUs,(unsigned)errorOffset.load());
-  Serial.printf("LOOPFLASH free_before=%u read_bytes=%u expected=%u verify_us=%u pcm_before=%u pcm_after=%u pcm_cap=%u\n",(unsigned)loopFree,(unsigned)loopReadBytes,(unsigned)sizeof(GzipState),(unsigned)loopVerifyUs,(unsigned)loopBefore,(unsigned)loopAfter,(unsigned)CAP);
-  xSemaphoreGive(stateLock);Serial.println("OK LOOPINFO");return;
+  reply.printf("LOOP status=%s bytes=%u scan_us=%u write_us=%u restore_us=%u restore_max_us=%u hits=%u\n",loopStatus,(unsigned)loopBytes,(unsigned)loopScanUs,(unsigned)loopWriteUs,(unsigned)loopRestoreUs,(unsigned)loopRestoreMax,(unsigned)loopHits);
+  reply.printf("LOOPDIAG streaming=%u playing=%u raw=%u target=%u pos=%u pass=%u calls=%u ends=%u fallback=%u fallback_us=%u error=%u\n",(unsigned)streaming,(unsigned)playing.load(),(unsigned)loopRaw,(unsigned)loopPosition,(unsigned)pos,(unsigned)loopPass,(unsigned)loopCalls,(unsigned)loopEnd,(unsigned)loopFallback,(unsigned)loopFallbackUs,(unsigned)errorOffset.load());
+  reply.printf("LOOPFLASH free_before=%u read_bytes=%u expected=%u verify_us=%u pcm_before=%u pcm_after=%u pcm_cap=%u\n",(unsigned)loopFree,(unsigned)loopReadBytes,(unsigned)sizeof(GzipState),(unsigned)loopVerifyUs,(unsigned)loopBefore,(unsigned)loopAfter,(unsigned)CAP);
+  xSemaphoreGive(stateLock);reply.println("OK LOOPINFO");return;
  }
- if(cmd=="VGZINFO"){xSemaphoreTake(stateLock,portMAX_DELAY);vgzInfo();xSemaphoreGive(stateLock);Serial.println("OK VGZINFO");return;}
- if(cmd=="FSINFO"){fsInfo();Serial.println("OK FSINFO");return;}
- if(cmd=="DEBUG ON"||cmd=="DEBUG OFF"){debugLogs=cmd=="DEBUG ON";debugLast=millis();Serial.println(debugLogs?"OK DEBUG ON":"OK DEBUG OFF");return;}
+ if(cmd=="VGZINFO"){xSemaphoreTake(stateLock,portMAX_DELAY);vgzInfo();xSemaphoreGive(stateLock);reply.println("OK VGZINFO");return;}
+ if(cmd=="FSINFO"){
+  if(playing.load()){reply.println("ERR FSINFO BUSY");return;}
+  unsigned count=0;if(fsOK){File root=LittleFS.open("/");for(File f=root.openNextFile();f;f=root.openNextFile()){const char* n=f.name();if(*n=='/')++n;if(!f.isDirectory()&&safeName(n))++count;f.close();}root.close();}
+  reply.printf("FS mounted=%u total=%u used=%u count=%u\n",unsigned(fsOK),fsOK?(unsigned)LittleFS.totalBytes():0u,fsOK?(unsigned)LittleFS.usedBytes():0u,count);fsInfo();reply.println("OK FSINFO");return;
+ }
+ if(cmd=="DEBUG ON"||cmd=="DEBUG OFF"){debugLogs=cmd=="DEBUG ON";diagCollect.store(debugLogs);diagReset();reply.println(debugLogs?"OK DEBUG ON":"OK DEBUG OFF");return;}
  if(cmd=="DEBUG 1"||cmd=="DEBUG 5"||cmd=="DEBUG 10"){
-  debugPeriod=cmd.substring(6).toInt()*1000;debugLast=millis();Serial.println("OK DEBUG PERIOD");return;
+  debugPeriod=cmd.substring(6).toInt()*1000;diagReset();reply.println("OK DEBUG PERIOD");return;
  }
+ if(cmd=="DEBUG RESET"){diagReset();reply.println("OK DEBUG RESET");return;}
+ if(cmd=="DEBUG?"){reply.printf("DEBUG enabled=%u period_ms=%lu epoch=%lu\nOK DEBUG?\n",unsigned(debugLogs),(unsigned long)debugPeriod,(unsigned long)diagEpoch);return;}
+ if(cmd=="DIAGCAP"){reply.println("CAP frames 1\nCAP blocks 1\nCAP sum_us 1\nCAP max_us 1\nCAP miss 1\nCAP peak 0\nCAP clip 0\nCAP peak_pre_fade 1\nCAP clip_pre_fade 1\nCAP under 1\nCAP under_total 1\nCAP missing_frames 1\nCAP buf_cfg 1\nCAP buf_now 1\nCAP buf_min 1\nCAP buf_cap 0\nCAP buf_max 0\nCAP partial NA\nCAP heap_total 0\nCAP wall_ms 0\nCAP load_ms 0\nCAP switch_ms 0\nCAP restore_us 0\nCAP bt_conn 1\nCAP heap_free 1\nCAP heap_largest 1\nCAP heap_min 1\nOK DIAGCAP");return;}
+ if(cmd=="TRACK?"){reply.printf("TRACK %08lX %s %lu\nOK TRACK?\n",(unsigned long)trackGen,trackGen?activePath.c_str()+1:"-",(unsigned long)(trackGen?selectedSize:0));return;}
  if(cmd=="OLEDINFO"){panelInfo();return;}
  if(cmd=="BTDIAG"){
-  char b[192];snprintf(b,sizeof(b),"BTDIAG media=%d alloc_fail=%u last_size=%u last_caps=%08x dropped=%u\nOK BTDIAG\n",mediaState.load(),(unsigned)allocFails.load(),(unsigned)allocLastSize.load(),(unsigned)allocLastCaps.load(),(unsigned)debugDropped);Serial.print(b);return;
+  char b[192];snprintf(b,sizeof(b),"BTDIAG media=%d alloc_fail=%u last_size=%u last_caps=%08x dropped=%u\nOK BTDIAG\n",mediaState.load(),(unsigned)allocFails.load(),(unsigned)allocLastSize.load(),(unsigned)allocLastCaps.load(),(unsigned)debugDropped);reply.print(b);return;
  }
  // 正常なファイルシステムの誤消去を防ぐ。未マウント時だけ復旧を試す。
- if(cmd=="FORMAT"){if(fsOK){Serial.println("ERR FORMAT ALREADY MOUNTED");return;}stopTrack();fsOK=mountStorage(true);panelInvalidateList();Serial.println(fsOK?"OK FORMAT":"ERR FORMAT");return;}
- if(cmd=="INFO"){Serial.printf("INFO source=%s size=%u active=%s fs=%s\n",activePath.length()?"uploaded":"none",(unsigned)trackSize,activePath.c_str(),fsOK?"OK":"UNAVAILABLE");return;}
- if(cmd=="STATUS"){Serial.printf("STATUS playing=%d putack=1024 model=ESP32 fw=BT-Lite07Q4 gd3=1 partmute=1 playinfo=1 btname=1 btsetup=1 mode=PLAYER\nOK STATUS\n",playing.load());return;}
- if(cmd=="LIST"){listFiles();return;}
+ if(cmd=="FORMAT"){if(fsOK){reply.println("ERR FORMAT ALREADY MOUNTED");return;}stopTrack();fsOK=mountStorage(true);panelInvalidateList();reply.println(fsOK?"OK FORMAT":"ERR FORMAT");return;}
+ if(cmd=="STATUS"){reply.printf("STATUS protocol=8 playing=%d putack=1024 model=ESP32 fw=Rev8.0d p=1 m=1 d=1 gd3=1 partmute=1 btname=1 btsetup=1 mode=PLAYER\nSTATUS audio=A2DP dac=NONE volume=PCM rate=44100 bits=16 heap_scope=8BIT cpu_mhz=%u\nOK STATUS\n",playing.load(),(unsigned)ESP.getCpuFreqMHz());return;}
+ if(cmd=="LIST"){if(playing.load())reply.println("ERR LIST BUSY");else listFiles();return;}
  if(cmd=="GD3LIST"){gd3List();return;}
- if(cmd=="m"||cmd=="M"){meters.store(!meters.load());return;}
- if(cmd=="STOP"){stopTrack();Serial.println("OK STOP");return;}
- if(cmd=="PLAY"){Serial.println(activePath.length()&&selectTrack(activePath)?"OK PLAY":"ERR PLAY");return;}
- if(cmd.startsWith("REPEAT ")){String m=cmd.substring(7);if(m=="ONE")repeatMode=0;else if(m=="ALL")repeatMode=1;else if(m=="OFF")repeatMode=2;else{Serial.println("ERR REPEAT");return;}Serial.println("OK REPEAT");return;}
- if(!fsOK){Serial.println("ERR FS");return;}
- if(cmd.startsWith("SELECT ")||cmd.startsWith("DELETE ")){String n=cmd.substring(7);if(!safeName(n.c_str())){Serial.println("ERR NAME");return;}String p="/"+n;if(!LittleFS.exists(p)){Serial.println("ERR NOT FOUND");return;}if(cmd.startsWith("SELECT "))Serial.println(selectTrack(p)?"OK SELECT PLAY":"ERR VGM/VGZ");else{if(p==activePath){stopTrack();activePath="";}if(!gd3Invalidate(p)){Serial.println("ERR DELETE CACHE");return;}bool removed=LittleFS.remove(p);if(removed)panelInvalidateList();Serial.println(removed?"OK DELETE":"ERR DELETE");}return;}
- if(cmd.startsWith("PUT ")||cmd.startsWith("PUTACK ")){bool ack=cmd.startsWith("PUTACK ");char n[56];unsigned long sz,crc;if(sscanf(cmd.c_str()+(ack?7:4),"%55s %lu %lx",n,&sz,&crc)!=3||!safeName(n)||sz<18||sz>4000000){Serial.println("ERR HEADER");return;}if(playing.load()){Serial.println("ERR PLAYING STOP FIRST");return;}stopTrack();LittleFS.remove("/upload.tmp");if(sz>LittleFS.totalBytes()-LittleFS.usedBytes()){Serial.println("ERR SPACE");return;}uploadFile=LittleFS.open("/upload.tmp","w");if(!uploadFile){Serial.println("ERR OPEN");return;}uploadPath=String("/")+n;uploadSize=sz;uploadRemaining=sz;
+ if(cmd.startsWith("GD3GET ")){if(playing.load()){reply.println("ERR GD3GET BUSY");return;}String n=cmd.substring(7);if(!safeName(n.c_str())){reply.println("ERR GD3GET ARG");return;}String path="/"+n;if(!fsOK||!LittleFS.exists(path)){reply.println("ERR GD3GET NOT_FOUND");return;}gd3Send(path,"GD3");reply.println("OK GD3GET");return;}
+ if(cmd.startsWith("SELECT ")||cmd.startsWith("DELETE ")){
+  bool selecting=cmd.startsWith("SELECT ");const char* verb=selecting?"SELECT":"DELETE";
+  if(!fsOK){reply.printf("ERR %s FS\n",verb);return;}
+  String n=cmd.substring(7);if(!safeName(n.c_str())){reply.printf("ERR %s ARG\n",verb);return;}
+  String p="/"+n;if(!LittleFS.exists(p)){reply.printf("ERR %s NOT_FOUND\n",verb);return;}
+  if(selecting)reply.println(selectTrack(p)?"OK SELECT PLAY":"ERR SELECT FORMAT");
+  else{
+   if(playing.load()){reply.println("ERR DELETE BUSY");return;}
+   if(p==activePath)stopTrack();
+   if(!gd3Invalidate(p)){reply.println("ERR DELETE CACHE");return;}
+   bool removed=LittleFS.remove(p);
+   if(removed){if(p==activePath){activePath="";trackGen=0;selectedSize=0;sendTrack();}panelInvalidateList();}
+   reply.println(removed?"OK DELETE":"ERR DELETE WRITE");
+  }return;
+ }
+ if(cmd.startsWith("PUT ")||cmd.startsWith("PUTACK ")){bool ack=cmd.startsWith("PUTACK ");if(!fsOK){reply.printf("ERR %s FS\n",ack?"PUTACK":"PUT");return;}char n[56],sizes[11],crcs[9],extra;unsigned sz=0,crc=0;if(sscanf(cmd.c_str()+(ack?7:4),"%55s %10s %8s %c",n,sizes,crcs,&extra)!=3||!safeName(n)||strlen(sizes)>7||!rev8Digits(sizes,strlen(sizes),false,sz)||!rev8Digits(crcs,8,true,crc)||sz<18||sz>4000000){reply.printf("ERR %s ARG\n",ack?"PUTACK":"PUT");return;}if(playing.load()){reply.printf("ERR %s BUSY\n",ack?"PUTACK":"PUT");return;}stopTrack();LittleFS.remove("/upload.tmp");if(sz>LittleFS.totalBytes()-LittleFS.usedBytes()){reply.printf("ERR %s SPACE\n",ack?"PUTACK":"PUT");return;}uploadFile=LittleFS.open("/upload.tmp","w");if(!uploadFile){reply.printf("ERR %s OPEN\n",ack?"PUTACK":"PUT");return;}uploadPath=String("/")+n;uploadSize=sz;uploadRemaining=sz;
  // 小さいVGZは受信完了までRAMに保持し、Flash書き込みによるUART取りこぼしを回避。
  uploadAck=ack;uploadFill=0;
  if(!ack && sz<=49152 && ESP.getFreeHeap()>sz+20000) uploadStage=(uint8_t*)malloc(sz);
- expectedCRC=crc;uploadCRC=0;lastRx=millis();receiving=true;panelBusy(true);lastRx=millis();Serial.println(ack?"READY ACK 1024":"READY");return;}
- Serial.println("ERR CMD");
+ expectedCRC=crc;uploadCRC=0;lastRx=millis();receiving=true;panelBusy(true);lastRx=millis();reply.println(ack?"READY ACK 1024":"READY");return;}
+ reply.println("ERR CMD");
 }
-void abortUpload(const char *err){free(uploadStage);uploadStage=nullptr;uploadFile.close();LittleFS.remove("/upload.tmp");receiving=false;uploadAck=false;uploadFill=0;Serial.println(err);telemetryCommandEnd=millis();}
+void abortUpload(const char *err){if(uploadRemaining)uploadQuarantine=true;bool ack=uploadAck;free(uploadStage);uploadStage=nullptr;uploadFile.close();LittleFS.remove("/upload.tmp");receiving=false;uploadAck=false;uploadFill=0;reply.printf("ERR %s %s\n",ack?"PUTACK":"PUT",!strncmp(err,"ERR ",4)?err+4:err);reply.clear();telemetryCommandEnd=millis();}
 void pollUSB(){
+ if(uploadQuarantine){while(Serial.available())Serial.read();return;}
  if(receiving){
   // ACK方式：1ブロックを受信し終えてからFlashへ書く。PCはACKまで次を送らない。
   // 転送開始時にstopTrackの完了を待機済み。receiving中は選曲・GD3解析も行わない。
@@ -800,10 +884,10 @@ void pollUSB(){
    if(uploadFill==target){
     if(uploadFile.write(workBuffer(),target)!=target){abortUpload("ERR WRITE");return;}
     uploadCRC=crcUpdate(uploadCRC,workBuffer(),target);uploadRemaining-=target;uploadFill=0;lastRx=millis();
-    if(uploadRemaining)Serial.printf("ACK %lu\n",(unsigned long)(uploadSize-uploadRemaining));
+    if(uploadRemaining)reply.printf("ACK %lu\n",(unsigned long)(uploadSize-uploadRemaining));
    }
   }else{
-   // 旧Managerとの互換用。従来の連続受信方式を維持。
+   // PUT（ACKなし）も現行の連続受信方式を維持。
    uint8_t b[512];size_t n=Serial.available();if(n>sizeof(b))n=sizeof(b);if(n>uploadRemaining)n=uploadRemaining;
    if(n){n=Serial.readBytes((char*)b,n);lastRx=millis();if(uploadStage){memcpy(uploadStage+uploadSize-uploadRemaining,b,n);}else if(uploadFile.write(b,n)!=n){abortUpload("ERR WRITE");return;}uploadCRC=crcUpdate(uploadCRC,b,n);uploadRemaining-=n;}
   }
@@ -811,18 +895,33 @@ void pollUSB(){
   if(!uploadRemaining){
    if(uploadCRC!=expectedCRC){abortUpload("ERR CRC");return;}
    if(uploadStage){size_t written=uploadFile.write(uploadStage,uploadSize);free(uploadStage);uploadStage=nullptr;if(written!=uploadSize){abortUpload("ERR WRITE");return;}}
-   uploadFile.close();receiving=false;uploadAck=false;uploadFill=0;
+   uploadFile.close();receiving=false;uploadFill=0;
    File f=LittleFS.open("/upload.tmp","r");uint8_t h[4];bool ok=f&&f.size()==uploadSize&&f.read(h,4)==4;f.close();
-   bool gz=uploadPath.endsWith(".vgz")||uploadPath.endsWith(".VGZ");ok=ok&&(gz?(h[0]==31&&h[1]==139&&h[2]==8):!memcmp(h,"Vgm ",4));
+   bool gz=!strcasecmp(uploadPath.c_str()+uploadPath.length()-4,".vgz");ok=ok&&(gz?(h[0]==31&&h[1]==139&&h[2]==8):!memcmp(h,"Vgm ",4));
    if(!ok){abortUpload("ERR FORMAT");return;}
    if(!gd3Invalidate(uploadPath)){abortUpload("ERR CACHE INVALIDATE");return;}
    if(!LittleFS.rename("/upload.tmp",uploadPath)){abortUpload("ERR SAVE");return;}
    // 最終ブロックはACKではなく保存成功を返す。
-   Serial.println("OK SAVED");gd3Build(uploadPath);panelInvalidateList();telemetryCommandEnd=millis();
+   reply.println("OK SAVED");uploadAck=false;reply.clear();if(uploadPath==activePath){activePath="";trackGen=0;selectedSize=0;sendTrack();}gd3Build(uploadPath);panelInvalidateList();telemetryCommandEnd=millis();
   }
   return;
  }
- while(Serial.available()){char c=Serial.read();if(c=='\n'||c=='\r'){if(line.length()){handleCommand(line);telemetryCommandEnd=millis();line="";}if(receiving)break;}else if(line.length()<120)line+=c;else line="";}
+ inputLine.expire();
+ while(Serial.available()){
+  int c=Serial.read();int result=inputLine.feed(c);
+  if(c!='\n')continue;
+  cancelDebugOutput();
+  if(result<0){reply.clear();reply.println("ERR LINE LENGTH");}
+  else if(result>0){
+   const char* cmd=rev8Unwrap(inputLine.data);
+   if(!cmd)reply.println("ERR LINE ARG");
+   else if(inputLine.cr && (!strncmp(cmd,"PUT ",4)||!strncmp(cmd,"PUTACK ",7)))reply.println("ERR PUT ARG");
+   else if(!mngCommand(cmd))handleCommand(String(cmd));
+  }
+  inputLine.reset();telemetryCommandEnd=millis();
+  if(receiving)break;reply.clear();
+ }
+
 }
 // 曲末のリピートは暫定的に曲頭から再開（VGZのループ点復元は未実装）。
 void pollRepeat(){if(fadeRemaining.load()>=0)return;if(!endEvent.exchange(false)||errorOffset.load()||!activePath.length()||repeatMode==2)return;if(repeatMode==0){requestTrack(1,activePath);return;}File root=LittleFS.open("/");String first,next;for(File f=root.openNextFile();f;f=root.openNextFile()){String n=f.name();if(n.startsWith("/"))n.remove(0,1);if(!f.isDirectory()&&safeName(n.c_str())){String p="/"+n;if(!first.length()||p<first)first=p;if(p>activePath&&(!next.length()||p<next))next=p;}f.close();}if(!next.length())next=first;if(next.length())selectTrack(next);}
@@ -836,76 +935,49 @@ void setup(){
  esp_err_t hook=heap_caps_register_failed_alloc_callback(allocFailed);
  // PUTACKは1024バイト単位。実機確認した2048バイト設定を採用。
  Serial.setRxBufferSize(2048);Serial.begin(115200);delay(1000);
- Serial.printf("BT-Lite07Q4 VGZ flash snapshot heap_before=%u tick_hz=%u\n",(unsigned)ESP.getFreeHeap(),(unsigned)configTICK_RATE_HZ);
- Serial.printf("ALLOC hook=%s\n",esp_err_to_name(hook));
- Serial.printf("BOOT reset_reason=%d\n",(int)esp_reset_reason());
+ reply.printf("Rev8.0d VGZ flash snapshot heap_before=%u tick_hz=%u\n",(unsigned)ESP.getFreeHeap(),(unsigned)configTICK_RATE_HZ);
+ reply.printf("ALLOC hook=%s\n",esp_err_to_name(hook));
+ reply.printf("BOOT reset_reason=%d\n",(int)esp_reset_reason());
  // 07M以降: Arduino Runs Onで既存loopTaskをCore0へ移す。再生タスクはCore1固定。
  // IDEの設定漏れを実機ログで判別できるようにする（追加タスクなし）。
- Serial.printf("COREMAP loop=%d render_target=1\n",(int)xPortGetCoreID());
- if(xPortGetCoreID()!=0)Serial.println("COREMAP WARN: set Arduino Runs On to Core 0 for 07Q3 operation");
+ reply.printf("COREMAP loop=%d render_target=1\n",(int)xPortGetCoreID());
+ if(xPortGetCoreID()!=0)reply.println("COREMAP WARN: set Arduino Runs On to Core 0 for Rev8.0d operation");
  // BLEは使用しない。コントローラ初期化前に解放を試みる。
  btMemReport("BEFORE_RELEASE");
  uint32_t before=ESP.getFreeHeap();
  esp_err_t ble=esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
- Serial.printf("BTMEM result=%s before=%u after=%u largest=%u\n",esp_err_to_name(ble),(unsigned)before,(unsigned)ESP.getFreeHeap(),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+ reply.printf("BTMEM result=%s before=%u after=%u largest=%u\n",esp_err_to_name(ble),(unsigned)before,(unsigned)ESP.getFreeHeap(),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
  btMemReport("AFTER_RELEASE");
  loadBtBootName();
  if(btSetupRequested()){btSetupBegin(btBootName);return;}
+ masterVolume.restore();
  uzlib_init();
- Serial.printf("UZLIB state=%u decoder=%u PCM_MONO=%u\n",(unsigned)sizeof(uzlib_uncomp),(unsigned)sizeof(GzipState),(unsigned)CAP);
+ reply.printf("UZLIB state=%u decoder=%u PCM_MONO=%u\n",(unsigned)sizeof(uzlib_uncomp),(unsigned)sizeof(GzipState),(unsigned)CAP);
  decoder=(GzipState*)malloc(sizeof(GzipState));
- if(!decoder){Serial.println("ERR VGZ ALLOC");return;}
+ if(!decoder){reply.println("ERR VGZ ALLOC");return;}
  fm=OPLL_new(3579545,RATE);psg=PSG_new(1789773,RATE);scc=SCC_new(3579545,RATE);
  ring=xStreamBufferCreate(CAP,1);
- if(!fm||!psg||!scc||!ring){Serial.println("Allocation failed");return;}
+ if(!fm||!psg||!scc||!ring){reply.println("Allocation failed");return;}
  stateLock=xSemaphoreCreateMutex();requestDone=xSemaphoreCreateBinary();
  esp_log_level_set("esp_littlefs",ESP_LOG_VERBOSE);
- fsInfo();fsOK=mountStorage(true);if(fsOK){LittleFS.remove(snapPath);LittleFS.remove(gd3Temp);}fsInfo();
- if(!stateLock||!requestDone){Serial.println("ERR MUTEX");return;}
- if(xTaskCreatePinnedToCore(renderTask,"render",8192,nullptr,2,nullptr,1)!=pdPASS){Serial.println("Task creation failed");return;}
+ fsInfo();fsOK=mountStorage(false);if(fsOK){LittleFS.remove(snapPath);LittleFS.remove(gd3Temp);}fsInfo();
+ if(!stateLock||!requestDone){reply.println("ERR MUTEX");return;}
+ if(xTaskCreatePinnedToCore(renderTask,"render",8192,nullptr,2,nullptr,1)!=pdPASS){reply.println("Task creation failed");return;}
  btMemReport("BEFORE_OLED");
  panelBegin();
  btMemReport("BEFORE_A2DP");
- a2dp.set_on_audio_state_changed(onAudioState);a2dp.set_local_name("MSoniX-ESP32");a2dp.set_data_callback_in_frames(getAudio);a2dp.start(btBootName);
+ audioOutput.begin(btBootName,onAudioState,getAudio);
  btMemReport("AFTER_A2DP_START");
- if(!fsOK)Serial.println("LittleFS mount failed; FORMAT initializes storage");
- ready=true;Serial.println("MSoniX ESP32 ready / Manager / m=toggle meters");
+ if(!fsOK)reply.println("LittleFS mount failed; FORMAT initializes storage");
+ ready=true;reply.println("READY model=ESP32 fw=Rev8.0d");
 }
 void loop(){
  if(btSetupActive()){btSetupPoll();return;}
- static uint32_t prevU=0,prevM=0,prevCalls=0,prevBytes=0,prevTimeouts=0;
  if(!ready){delay(1000);return;}
  pollUnderLed();
- pollUSB();if(!receiving)pollRepeat();
- // コマンドの受信を先に処理し、診断出力は後回しにする。
- if(!receiving && millis()-debugLast>=debugPeriod){
-  debugLast=millis();
-  Stats s;uint32_t u,m,bmin;int mode;bool meter;
-  portENTER_CRITICAL(&mux);s=published;published=Stats{};u=under;m=missing;bmin=bufferMin;bufferMin=CAP;mode=active;meter=activeMeters;portEXIT_CRITICAL(&mux);
-  uint32_t calls=audioCalls.load(),bytes=audioBytes.load(),timeouts=sendTimeouts.load();
-  if(debugLogs && !Serial.available()){
-   if(debugPos<debugLen){++debugDropped;}else{
-    const char* names[]={"?","PSG","SCC","OPLL","ALL"};
-    // 浮動小数点のprintfを避け、固定小数点で従来の表示形式を維持。
-    uint32_t avg10=s.blocks?(uint32_t)(s.work*10/(uint64_t(s.blocks)*4)):0;
-    uint32_t load10=(uint32_t)(uint64_t(avg10)*RATE/640000);
-    uint32_t sec100=(uint32_t)(uint64_t(played.load())*100/RATE);
-    int n=snprintf(debugText,sizeof(debugText),
-     "BTDIAG media=%d alloc_fail=%u last_size=%u last_caps=%08x dropped=%u\n"
-     "AUDIO callbacks=%u pcm_bytes=%u render_stage=%u send_timeouts=%u\n"
-     "sec=%u.%02u %s meter=%d conn=%d blocks=%u render64_us=%u.%u max64_us=%u unused_key_us=%u send_max_us=%u deadline_miss=%u UNDER=%u dUNDER=%u dMissing=%u heap=%u largest=%u buffer=%u buffer_min=%u load=%u.%u%% peak=%u clip=%u\n"
-     "sec=%u.%02u done=%d error_offset=%u\n",
-     mediaState.load(),(unsigned)allocFails.load(),(unsigned)allocLastSize.load(),(unsigned)allocLastCaps.load(),(unsigned)debugDropped,
-     (unsigned)(calls-prevCalls),(unsigned)(bytes-prevBytes),(unsigned)renderStage.load(),(unsigned)(timeouts-prevTimeouts),
-     (unsigned)(sec100/100),(unsigned)(sec100%100),names[mode],meter,a2dp.is_connected(),(unsigned)s.blocks,(unsigned)(avg10/10),(unsigned)(avg10%10),(unsigned)(s.maxUs/4),(unsigned)s.resetMax,(unsigned)s.sendMax,(unsigned)s.miss,(unsigned)u,(unsigned)(u-prevU),(unsigned)(m-prevM),(unsigned)ESP.getFreeHeap(),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),(unsigned)xStreamBufferBytesAvailable(ring),(unsigned)bmin,(unsigned)(load10/10),(unsigned)(load10%10),(unsigned)s.peak,(unsigned)s.clip,
-     (unsigned)(sec100/100),(unsigned)(sec100%100),finished.load(),(unsigned)errorOffset.load());
-    debugPos=0;debugLen=(n>0 && n<(int)sizeof(debugText))?(size_t)n:0;if(!debugLen)++debugDropped;
-   }
-  }
-  prevCalls=calls;prevBytes=bytes;prevTimeouts=timeouts;prevU=u;prevM=m;
- }
- pumpDebugOutput();
- pumpTelemetry();
- if(!receiving){panelControls();panelPoll();}
+ if(txPartial()){pumpDebugOutput();delay(1);return;}
+ pollUSB();if(!receiving&&!uploadQuarantine)pollRepeat();
+ if(!receiving&&!uploadQuarantine){panelControls();panelPoll();}
+ if(!uploadQuarantine){pumpTelemetry();scheduleDiagnostics();pumpDebugOutput();}
  if(receiving)taskYIELD();else delay(1);
 }

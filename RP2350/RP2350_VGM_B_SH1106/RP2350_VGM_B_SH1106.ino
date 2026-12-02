@@ -1,4 +1,7 @@
 #include <I2S.h>
+#include <hardware/clocks.h>
+#include "rev8_wire.h"
+#include "volume_control.h"
 #include <Wire.h>
 #include <U8g2lib.h>
 #include <stdio.h>
@@ -9,6 +12,7 @@
 #include "emu2413.h"
 #include "emu2149.h"
 #include "emu2212.h"
+#include "scc_vgm.h"
 
 #define MINIZ_NO_STDIO
 #define MINIZ_NO_ARCHIVE_APIS
@@ -35,7 +39,8 @@ OPLL *fm; PSG *psg; SCC *scc;
 static bool useFM=true, usePSG=true, useSCC=true;
 uint32_t pos, waitSamples=0, frames=0, peak=0, clipped=0;
 volatile bool audioActive=true;
-uint32_t work=0, maxWork=0, blocks=0;
+uint64_t work=0;
+uint32_t maxWork=0, blocks=0, misses=0;
 bool done=false;
 // 通信通知はCore0のみで管理する。音源演算とは独立。
 static bool debugLogs=false, telemetryEnabled=false;
@@ -56,7 +61,20 @@ uint32_t trackSize=0, uploadRemaining=0, uploadCRC=0xffffffffu, expectedCRC=0;
 char activePath[64]="/track.vgm", uploadPath[64]="/track.vgm";
 uint8_t readCache[2048];
 uint32_t cacheStart=0, cacheLen=0;
-char cmdLine[96]; uint8_t cmdLen=0;
+Rev8Reply reply;
+static Rev8Input inputLine;
+static bool uploadQuarantine=false,streamError=false;
+static volatile bool metersEnabled=true;
+static uint32_t uploadLast=0,trackGen=0,genCounter=0,selectedSize=0;
+static uint16_t pseq=0;
+static char pendingTag[7]={0};
+static bool pendingIsM=false;
+static char txBuffer[768];
+static size_t txLen=0,txPos=0;
+static uint32_t diagEpoch=0,diagN=0,diagUnderTotal=0,heapMin=0;
+static void clearInterval();
+static void cancelOutput();
+static void sendTrack();
 volatile bool oledReceiving=false;
 volatile bool oledLoading=false;
 // 0=repeat one, 1=repeat all, 2=play all once. Serial: REPEAT ONE/ALL/OFF
@@ -66,7 +84,10 @@ volatile uint8_t repeatMode=0;
 // Rev4 controls: all GPIO and filesystem actions are owned by Core0.
 constexpr int ENC_A=10, ENC_B=11, ENC_SW=12, BTN_BACK=13, BTN_CONFIRM=14;
 enum UiMode : uint8_t { UI_WAIT=0, UI_SELECT=1, UI_PLAY=2 };
-volatile uint8_t uiMode=UI_WAIT, uiVolume=80;
+volatile uint8_t uiMode=UI_WAIT;
+static VolumeController volume;
+volatile uint8_t uiVolume=VolumeController::DEFAULT_VOLUME;
+static void setVolume(uint8_t v){volume.store(v);uiVolume=volume.load();}
 volatile uint8_t uiSelected=0, uiTrackCount=0;
 volatile uint8_t uiFlashPercent=0; // Core0 LittleFS.info(), Core1 render only
 constexpr uint8_t MAX_TRACKS=128;
@@ -95,12 +116,12 @@ static void toggleMute(uint32_t m){if(solo){partMute=savedMute;solo=0;}partMute=
 static void toggleSolo(unsigned c){if(solo==c){partMute=savedMute;solo=0;}else{if(!solo)savedMute=partMute;solo=c;partMute=0x1ffffu^(1u<<(c-1));}}
 static void clearMute(){partMute=savedMute=0;solo=0;partMode=false;}
 
-static int32_t gainQ16=0; // Smoothed audio gain (Core0 only).
+static PCMVolume pcmVolume; // Core0のみ
 bool safeName(const char *name);
 static uint32_t crcUpdate(uint32_t crc,const uint8_t *p,size_t n);
 void useFactory();
 void stopAudio(){ if(audioActive){i2s.end();audioActive=false;} }
-void resumeAudio(){if(!audioActive){audioActive=i2s.begin(RATE);if(!audioActive)Serial.println("ERR I2S RESTART");}}
+void resumeAudio(){if(!audioActive){audioActive=i2s.begin(RATE);if(!audioActive)streamError=true;}}
 bool openUploaded();
 void resetPlayback();
 void setTitle(const char *name){
@@ -190,45 +211,56 @@ static bool openTrackPath(const char *path){
 }
 // A faded transition keeps I2S running so the queued fade tail is not discarded.
 static void gd3Send(const String &p,const char *prefix);
+// 自発通知だけIDを外す。遅延応答は選曲要求のIDを保存して返す。
+static void sendTrack(){
+ if(!Serial)return;
+ char tag[7];memcpy(tag,reply.tag(),7);reply.clear();
+ reply.printf("TRACK %08lX %s %lu\n",(unsigned long)trackGen,trackGen?activePath+1:"-",(unsigned long)selectedSize);
+ if(tag[0])reply.set(tag);
+}
 static bool startTrack(const char *name,bool keepAudio){
  char path[64];snprintf(path,sizeof(path),"/%s",name);
- done=true;playbackEnabled=false;useFactory();strcpy(activePath,path);
+ bool changed=!trackGen || strcmp(activePath,path);
+ cancelOutput();done=true;playbackEnabled=false;useFactory();
  if(!keepAudio)stopAudio();
- gd3Send(String(path),"GD3PLAY");
- resetPlayback();resumeAudio();
- if(done || !audioActive){enterWait();return false;}
- setTitle(name);for(unsigned i=0;i<uiTrackCount;i++)if(!strcmp(trackNames[i],name)){uiSelected=i;break;}playbackEnabled=true;uiMode=UI_PLAY;return true;
+ // 曲変更時だけ設定を保存。失敗時は再生を優先する。
+ if(changed && fsOK)volume.saveIfChanged();
+ strcpy(activePath,path);oledLoading=true;streamError=false;
+ uint32_t next=++genCounter;if(!next)next=++genCounter;
+ char tag[7],prefix[32];memcpy(tag,reply.tag(),7);reply.clear();
+ snprintf(prefix,sizeof(prefix),"GD3PLAY %08lX",(unsigned long)next);if(Serial)gd3Send(String(path),prefix);
+ if(tag[0])reply.set(tag);
+ resetPlayback();resumeAudio();oledLoading=false;
+ if(done || !audioActive){enterWait();streamError=true;trackGen=selectedSize=0;sendTrack();clearInterval();return false;}
+ trackGen=next;selectedSize=trackFile.size();
+ setTitle(name);for(unsigned i=0;i<uiTrackCount;i++)if(!strcmp(trackNames[i],name)){uiSelected=i;break;}
+ playbackEnabled=true;uiMode=UI_PLAY;clearInterval();sendTrack();return true;
 }
-static void requestTrack(const char *name,bool usb){
+static void requestTrack(const char *name,bool usb,bool isM){
  if(playbackEnabled && !done && strcmp(activePath+1,name)){
   strncpy(pendingName,name,sizeof(pendingName)-1);pendingName[sizeof(pendingName)-1]=0;
-  pendingAction=FADE_SELECT;pendingUsb=usb;
-  if(!fading){fading=true;fadeLeft=FADE_SAMPLES;}
-  uiMode=UI_PLAY;
+  pendingAction=FADE_SELECT;pendingUsb=usb;pendingIsM=isM;if(usb)memcpy(pendingTag,reply.tag(),7);
+  if(!fading){fading=true;fadeLeft=FADE_SAMPLES;}uiMode=UI_PLAY;
  }else{
   bool ok=startTrack(name,false);
-  if(usb)Serial.println(ok?"OK SELECT PLAY":"ERR VGM/VGZ");
-  else if(!ok)Serial.println("ERR SELECT FILE");
+  if(usb)reply.println(isM?(ok?"OK M":"ERR M FORMAT"):(ok?"OK SELECT PLAY":"ERR SELECT FORMAT"));
  }
 }
 static void requestStop(bool usb){
  if(playbackEnabled && !done){
-  pendingAction=FADE_STOP;pendingUsb=usb;
-  if(!fading){fading=true;fadeLeft=FADE_SAMPLES;}
-  uiMode=UI_PLAY;
- }else{enterWait();if(usb)Serial.println("OK STOP");}
+  pendingAction=FADE_STOP;pendingUsb=usb;if(usb)memcpy(pendingTag,reply.tag(),7);
+  if(!fading){fading=true;fadeLeft=FADE_SAMPLES;}uiMode=UI_PLAY;
+ }else{cancelOutput();enterWait();streamError=false;clearInterval();if(usb)reply.println("OK M");}
 }
 static void finishFade(){
- FadeAction action=pendingAction;bool usb=pendingUsb;
- cancelFade();
- if(action==FADE_SELECT){
-  bool ok=startTrack(pendingName,true);
-  if(usb)Serial.println(ok?"OK SELECT PLAY":"ERR VGM/VGZ");
-  else if(!ok)Serial.println("ERR SELECT FILE");
- }else{enterWait();if(usb)Serial.println("OK STOP");}
+ FadeAction action=pendingAction;bool usb=pendingUsb,isM=pendingIsM;
+ char tag[7];memcpy(tag,pendingTag,7);cancelFade();reply.clear();if(usb && tag[0])reply.set(tag);
+ if(action==FADE_SELECT){bool ok=startTrack(pendingName,true);if(usb)reply.println(isM?(ok?"OK M":"ERR M FORMAT"):(ok?"OK SELECT PLAY":"ERR SELECT FORMAT"));}
+ else{cancelOutput();enterWait();streamError=false;clearInterval();if(usb)reply.println("OK M");}
+ reply.clear();commandEnd=millis();
 }
 void selectTrack(uint8_t index){
- if(index<uiTrackCount)requestTrack(trackNames[index],false);
+ if(index<uiTrackCount)requestTrack(trackNames[index],false,false);
 }
 void pollControls(){
  // 4-state quadrature decoder, one action per complete detent (4 edges).
@@ -243,7 +275,7 @@ void pollControls(){
  else if(accum<=-4){dir=-1;accum=0;}
  if(dir){
   if(uiMode==UI_PLAY && partMode){partCh=(partCh+17+dir)%17;}
-  else if(uiMode==UI_PLAY){int v=int(uiVolume)+dir;uiVolume=uint8_t(constrain(v,0,99));}
+  else if(uiMode==UI_PLAY){int v=int(uiVolume)+dir;setVolume(uint8_t(constrain(v,0,99)));}
   else if(uiMode==UI_SELECT && uiTrackCount){
    int v=int(uiSelected)+dir;
    if(v<0)v=uiTrackCount-1;else if(v>=uiTrackCount)v=0;
@@ -264,11 +296,11 @@ void pollControls(){
     if(pendingUsb)continue; // Wait for the CDC command to complete.
     if(i==0 && uiMode==UI_PLAY && playbackEnabled){pushPending=true;pushAt=t;continue;}
     if(partMode && i!=0){if(i==1)toggleSolo(partCh+1);else toggleMute(partCh<9?511u:partCh<12?7u<<9:31u<<12);continue;}
-    if(i==0){if(uiMode==UI_SELECT)uiMode=externalSong?UI_PLAY:UI_WAIT;
+    if(i==0){if(uiMode==UI_SELECT)uiMode=trackGen?UI_PLAY:UI_WAIT;
              else {refreshTracks();uiMode=UI_SELECT;}}
     else if(i==1){requestStop(false);}
     else if(uiMode==UI_SELECT){selectTrack(uiSelected);}
-    else if(uiMode==UI_PLAY && externalSong){stopAudio();resetPlayback();resumeAudio();playbackEnabled=!done;}
+    else if(uiMode==UI_PLAY && trackGen){char n[56];strcpy(n,activePath+1);requestTrack(n,false,false);}
    }
   }
  }
@@ -279,23 +311,23 @@ static uint32_t crcUpdate(uint32_t crc,const uint8_t *p,size_t n){
  return crc;
 }
 uint8_t at(uint32_t p){
- if(!externalSong || !trackFile || p>=trackSize){done=true;return 0;}
+ if(!externalSong || !trackFile || p>=trackSize){done=true;streamError=true;return 0;}
  if(streaming){
-  if(p<gzState.produced && gzState.produced-p>32768u){done=true;return 0;}
-  while(p>=gzState.end){if(!refillGzip()){done=true;Serial.println("ERR VGZ STREAM");return 0;}}
+  if(p<gzState.produced && gzState.produced-p>32768u){done=true;streamError=true;return 0;}
+  while(p>=gzState.end){if(!refillGzip()){done=true;streamError=true;return 0;}}
   return gzState.dict[p&32767u];
  }
  if(p<cacheStart || p>=cacheStart+cacheLen){
-   if(!trackFile.seek(p)){done=true;return 0;}
+   if(!trackFile.seek(p)){done=true;streamError=true;return 0;}
    cacheStart=p;
    cacheLen=trackFile.read(readCache,sizeof(readCache));
-   if(!cacheLen){done=true;return 0;}
+   if(!cacheLen){done=true;streamError=true;return 0;}
  }
  return readCache[p-cacheStart];
 }
 uint32_t le32(uint32_t p){return uint32_t(at(p)) | uint32_t(at(p+1))<<8 | uint32_t(at(p+2))<<16 | uint32_t(at(p+3))<<24;}
 void resetPlayback(){
- cancelFade();uiInfinite=false;clearMute();oledRhythm=false;totalSamples=loopSamples=0;
+ cancelFade();streamError=false;uiInfinite=false;clearMute();oledRhythm=false;totalSamples=loopSamples=0;
  telemetryLoops=0;memset(telemetryPeak,0,sizeof(telemetryPeak));
  if(!openTrackPath(activePath)){if(trackFile)trackFile.close();externalSong=false;done=true;playbackEnabled=false;return;}
  if(at(0)!='V'||at(1)!='g'||at(2)!='m'||at(3)!=' '){done=true;return;}
@@ -309,14 +341,19 @@ void resetPlayback(){
  const uint32_t version=readHeaderU32(8);
  useFM=readHeaderU32(0x10)!=0;
  usePSG=version<0x151 || dataStart<0x78 || le32(0x74)!=0;
- useSCC=version<0x161 || dataStart<0xa0 || le32(0x9c)!=0;
+ // SCC+識別フラグは演奏データと重ならない有効なヘッダーからのみ取得。
+ const bool hasSccClock=vgmSccHasClock(version,dataStart,trackSize);
+ const uint32_t sccClock=hasSccClock?le32(0x9c):0;
+ useSCC=!hasSccClock || sccClock!=0;
+ // 音源リセット後、最初の演奏コマンドの前にモードを設定する。
+ vgmSccInitMode(scc,sccClock);
  totalSamples=readHeaderU32(0x18);loopSamples=readHeaderU32(0x20);
  const uint32_t rawLoop=readHeaderU32(0x1c);
  const uint32_t candidate=rawLoop ? 0x1c+rawLoop : 0;
  loopPosition=(candidate>=dataStart && candidate<trackSize) ? candidate : 0;
  pos=dataStart;waitSamples=frames=peak=clipped=0;
  done=done || (dataStart>=trackSize);started=false;startupBlocks=0;blocks=work=maxWork=under=partial=0;
- totalUnder=0;wallStart=millis();
+ totalUnder=0;wallStart=millis();pcmVolume.reset(volume.load());
  uiInfinite=!done && loopPosition!=0;oledFrames=0;oledDone=done;
 }
 bool openUploaded(){
@@ -390,8 +427,8 @@ static bool gd3Build(const String &p){
  File f=LittleFS.open(gd3Temp,"w");if(!f)return false;
  Gd3Writer w(f);w.text("{\"file\":\"");w.text(p.c_str()+1);w.text("\",");
  // 停止中のみ既存の展開器を借用し、再生開始時に初期化する。
- uint32_t savedSize=trackSize;
- const char *result=gd3Extract(p,w);useFactory();trackSize=savedSize;done=true;checkpoint=false;
+ uint32_t savedSize=trackSize;bool savedError=streamError;
+ const char *result=gd3Extract(p,w);useFactory();trackSize=savedSize;done=true;checkpoint=false;streamError=savedError;
  w.flush();f.close();
  bool ok=w.ok&&strcmp(result,"error")!=0;
  if(ok)ok=LittleFS.rename(gd3Temp,cache);
@@ -400,186 +437,148 @@ static bool gd3Build(const String &p){
 static void gd3Send(const String &p,const char *prefix){
  String cache=gd3Path(p);
  if(!LittleFS.exists(cache))gd3Build(p);
- File f=LittleFS.open(cache,"r");Serial.print(prefix);Serial.print(' ');
- if(f){uint8_t b[256];while(f.available()){size_t n=f.read(b,sizeof(b));if(!n)break;Serial.write(b,n);}f.close();Serial.println();}
- else {Serial.print("{\"file\":\"");Serial.print(p.c_str()+1);Serial.println("\",\"status\":\"error\"}");}
+ File f=LittleFS.open(cache,"r");reply.print(prefix);reply.print(' ');
+ if(f){uint8_t b[256];while(f.available()){size_t n=f.read(b,sizeof(b));if(!n)break;reply.write(b,n);}f.close();reply.println();}
+ else {reply.print("{\"file\":\"");reply.print(p.c_str()+1);reply.println("\",\"status\":\"error\"}");}
 }
 static void gd3List(){
- if(!fsOK){Serial.println("ERR FS");return;}
- if(playbackEnabled){Serial.println("ERR GD3LIST PLAYING");return;}
+ if(!fsOK){reply.println("ERR FS");return;}
+ if(playbackEnabled){reply.println("ERR GD3LIST PLAYING");return;}
  Dir dir=LittleFS.openDir("/");
  while(dir.next()){
   String n=dir.fileName();if(n.startsWith("/"))n.remove(0,1);
   if(safeName(n.c_str())){gd3Send("/"+n,"GD3");delay(1);}
  }
- Serial.println("OK GD3LIST");
+ reply.println("OK GD3LIST");
 }
 
 void listFiles(){
- if(!fsOK){Serial.println("ERR FS");return;}
+ if(!fsOK){reply.println("ERR FS");return;}
  FSInfo fsInfo;
- if(!LittleFS.info(fsInfo)){Serial.println("ERR FS INFO");return;}
- Serial.print("FS total=");Serial.print(fsInfo.totalBytes);Serial.print(" used=");Serial.println(fsInfo.usedBytes);
+ if(!LittleFS.info(fsInfo)){reply.println("ERR FS INFO");return;}
+ reply.print("FS total=");reply.print(fsInfo.totalBytes);reply.print(" used=");reply.println(fsInfo.usedBytes);
  Dir dir=LittleFS.openDir("/");
  while(dir.next()){
   String n=dir.fileName();
   const char *name=n.c_str();if(*name=='/')++name;
   if(!safeName(name))continue;
-  Serial.print("FILE ");Serial.print(n);Serial.print(" ");Serial.println(dir.fileSize());
+  reply.print("FILE ");reply.print(name);reply.print(" ");reply.println(dir.fileSize());
  }
- Serial.println("OK LIST");
+ reply.println("OK LIST");
 }
 
-void handleCommand(char *line){
- if(!strcmp(line,"MUTE?")||!strcmp(line,"MUTE CLEAR")||!strncmp(line,"MUTE TOGGLE ",12)||!strncmp(line,"SOLO ",5)){
-  unsigned v=0;char extra;
-  if(strcmp(line,"MUTE?")){
-   if(!playbackEnabled||pendingUsb){Serial.println("ERR MUTE STOPPED");return;}
-   if(!strcmp(line,"MUTE CLEAR")){partMute=savedMute=0;solo=0;}
-   else if(!strncmp(line,"MUTE TOGGLE ",12)&&sscanf(line+12,"%x %c",&v,&extra)==1&&v&&v<=0x1ffffu)toggleMute(v);
-   else if(!strncmp(line,"SOLO ",5)&&sscanf(line+5,"%u %c",&v,&extra)==1&&v>=1&&v<=17)toggleSolo(v);
-   else {Serial.println("ERR MUTE ARG");return;}
-  }
-  unsigned m=playbackEnabled?partMute:0, so=playbackEnabled?solo:0;
-  Serial.printf("MUTESTATE %05x %05x %u\nOK MUTE\n",so?(unsigned)savedMute:m,m,so);return;
+// 診断の区間は曲世代を跨がない。未取得値は0で代用しない。
+static void clearInterval(){work=0;blocks=maxWork=peak=clipped=under=partial=misses=0;debugLast=millis();}
+static void diagReset(){clearInterval();++diagEpoch;diagN=diagUnderTotal=heapMin=0;}
+static void cancelOutput(){
+ if(txPos && txPos<txLen && txBuffer[txPos-1]!='\n'){
+  size_t end=txPos;while(end<txLen && txBuffer[end]!='\n')++end;if(end<txLen)++end;
+  if(Serial)Serial.write((const uint8_t*)txBuffer+txPos,end-txPos);
+ }txLen=txPos=0;
+}
+static void handleCommand(const char *line){
+ if(pendingUsb){reply.println("ERR BUSY FADING");return;}
+ if(!strncmp(line,"M ",2)){
+  const char *c=line+2;unsigned v=0;
+  if(!strcmp(c,"P")){if(!trackGen){reply.println("ERR M NO_TRACK");return;}char n[56];strcpy(n,activePath+1);requestTrack(n,true,true);return;}
+  if(!strcmp(c,"X")){requestStop(true);return;}
+  if(c[0]=='V' && rev8Digits(c+1,2,false,v)){setVolume(v);reply.println("OK M");return;}
+  if(c[0]=='R' && rev8Digits(c+1,1,false,v)&&v<=2){repeatMode=v==0?2:v==1?0:1;reply.println("OK M");return;}
+  if(c[0]=='E' && rev8Digits(c+1,1,false,v)&&v<=1){metersEnabled=v!=0;reply.println("OK M");return;}
+  if(c[0]=='V'||c[0]=='R'||c[0]=='E'){reply.println("ERR M ARG");return;}
+  if(!*c||!strchr("CMTS",c[0])){reply.println("ERR M UNSUPPORTED");return;}
+  if(!playbackEnabled||fading){reply.println("ERR M STOPPED");return;}
+  if(!strcmp(c,"C")){partMute=savedMute=0;solo=0;}
+  else if((c[0]=='M'||c[0]=='T')&&rev8Digits(c+1,5,true,v)&&v<=0x1ffffu&&(c[0]=='M'||v)){
+   if(c[0]=='T')toggleMute(v);else{solo=0;partMute=savedMute=v;}
+  }else if(c[0]=='S'&&rev8Digits(c+1,2,false,v)&&v<=17){if(!v){if(solo)partMute=savedMute;solo=0;}else if(solo!=v)toggleSolo(v);}
+  else{reply.println("ERR M ARG");return;}reply.println("OK M");return;
  }
-
- if(!strcmp(line,"DEBUG ON") || !strcmp(line,"DEBUG OFF")){
-  debugLogs=!strcmp(line,"DEBUG ON");debugLast=millis();
-  work=maxWork=peak=clipped=under=partial=blocks=0;
-  Serial.println(debugLogs?"OK DEBUG ON":"OK DEBUG OFF");return;
- }
- if(!strcmp(line,"DEBUG 1") || !strcmp(line,"DEBUG 5") || !strcmp(line,"DEBUG 10")){
-  debugPeriod=atoi(line+6)*1000u;debugLast=millis();
-  work=maxWork=peak=clipped=under=partial=blocks=0;
-  Serial.println("OK DEBUG PERIOD");return;
- }
- if(!strcmp(line,"PLAYINFO OFF")){
-  telemetryEnabled=false;memset(telemetryPeak,0,sizeof(telemetryPeak));Serial.println("OK PLAYINFO OFF");return;
- }
- if(!strcmp(line,"PLAYINFO ON") || !strncmp(line,"PLAYINFO ON ",12)){
+ if(!strcmp(line,"DEBUG ON")||!strcmp(line,"DEBUG OFF")){debugLogs=!strcmp(line,"DEBUG ON");diagReset();reply.println(debugLogs?"OK DEBUG ON":"OK DEBUG OFF");return;}
+ if(!strcmp(line,"DEBUG 1")||!strcmp(line,"DEBUG 5")||!strcmp(line,"DEBUG 10")){debugPeriod=atoi(line+6)*1000u;diagReset();reply.println("OK DEBUG PERIOD");return;}
+ if(!strcmp(line,"DEBUG RESET")){diagReset();reply.println("OK DEBUG RESET");return;}
+ if(!strcmp(line,"DEBUG?")){reply.printf("DEBUG enabled=%u period_ms=%lu epoch=%lu\nOK DEBUG?\n",unsigned(debugLogs),(unsigned long)debugPeriod,(unsigned long)diagEpoch);return;}
+ if(!strcmp(line,"DIAGCAP")){reply.println("CAP frames 1\nCAP blocks 1\nCAP sum_us 1\nCAP max_us 1\nCAP miss 1\nCAP peak 1\nCAP clip 1\nCAP peak_pre_fade 0\nCAP clip_pre_fade 0\nCAP under 1\nCAP under_total 1\nCAP missing_frames NA\nCAP partial 1\nCAP buf_cfg 1\nCAP buf_cap 0\nCAP buf_now 0\nCAP buf_min 0\nCAP buf_max 0\nCAP heap_total 1\nCAP heap_free 1\nCAP heap_largest 0\nCAP heap_min 1\nCAP wall_ms 1\nCAP load_ms 0\nCAP switch_ms 0\nCAP restore_us 0\nCAP bt_conn NA\nOK DIAGCAP");return;}
+ if(!strcmp(line,"PLAYINFO OFF")){telemetryEnabled=false;memset(telemetryPeak,0,sizeof(telemetryPeak));reply.println("OK PLAYINFO OFF");return;}
+ if(!strcmp(line,"PLAYINFO ON")||!strncmp(line,"PLAYINFO ON ",12)){
   unsigned period=200;char extra;
-  if(strcmp(line,"PLAYINFO ON") && (sscanf(line+12,"%u %c",&period,&extra)!=1 || period<100 || period>5000)){
-   Serial.println("ERR PLAYINFO PERIOD");return;
-  }
-  telemetryPeriod=period;telemetryLast=millis();memset(telemetryPeak,0,sizeof(telemetryPeak));
-  telemetryEnabled=true;Serial.println("OK PLAYINFO ON");return;
+  if(strcmp(line,"PLAYINFO ON")&&(sscanf(line+12,"%u %c",&period,&extra)!=1||period<100||period>5000)){reply.println("ERR PLAYINFO ARG");return;}
+  telemetryPeriod=period;telemetryLast=millis();memset(telemetryPeak,0,sizeof(telemetryPeak));telemetryEnabled=true;reply.println("OK PLAYINFO ON");return;
  }
- // A deferred USB STOP/SELECT gets exactly one reply, after its fade.
- if(pendingUsb && strcmp(line,"INFO") && strcmp(line,"LIST") && strcmp(line,"STATUS")){
-  Serial.println("ERR BUSY FADING");return;
- }
- if(!strcmp(line,"MEMINFO")){
-  // 要求時だけヒープを計測する。最大連続領域は未取得。
-  Serial.print("MEMINFO heap_total=");Serial.print(rp2040.getTotalHeap());
-  Serial.print(" heap_used=");Serial.print(rp2040.getUsedHeap());
-  Serial.print(" heap_free=");Serial.print(rp2040.getFreeHeap());
-  Serial.print(" pcm_buffers=32 pcm_words=512 pcm_bytes=65536 playing=");Serial.println(playbackEnabled?1:0);
-  Serial.println("OK MEMINFO");return;
- }
+ if(!strcmp(line,"STATUS")){reply.printf("STATUS protocol=8 playing=%u putack=0 model=RP2350 fw=Rev8.0a p=1 m=1 d=1 gd3=1 partmute=1 btname=0 btsetup=0 getack=0 mode=PLAYER\nSTATUS audio=I2S dac=PCM5102A volume=PCM rate=44100 bits=16 heap_scope=RP_HEAP cpu_mhz=%lu\nOK STATUS\n",unsigned(playbackEnabled),(unsigned long)(clock_get_hz(clk_sys)/1000000));return;}
+ if(!strcmp(line,"TRACK?")){reply.printf("TRACK %08lX %s %lu\nOK TRACK?\n",(unsigned long)trackGen,trackGen?activePath+1:"-",(unsigned long)selectedSize);return;}
+ if(!strcmp(line,"MEMINFO")){reply.printf("D M ep=%lu n=%lu g=%lu heap_free=%lu heap_total=%lu heap_largest=NA\nOK MEMINFO\n",(unsigned long)diagEpoch,(unsigned long)diagN,(unsigned long)trackGen,(unsigned long)rp2040.getFreeHeap(),(unsigned long)rp2040.getTotalHeap());return;}
+ if(!strcmp(line,"FSINFO")){if(playbackEnabled){reply.println("ERR FSINFO BUSY");return;}FSInfo info;bool ok=fsOK&&LittleFS.info(info);reply.printf("FS mounted=%u total=%lu used=%lu count=%u\nOK FSINFO\n",unsigned(ok),(unsigned long)(ok?info.totalBytes:0),(unsigned long)(ok?info.usedBytes:0),unsigned(uiTrackCount));return;}
+ if(!strcmp(line,"LIST")){if(playbackEnabled)reply.println("ERR LIST BUSY");else listFiles();return;}
  if(!strcmp(line,"GD3LIST")){gd3List();return;}
- if(!strcmp(line,"INFO")){
-   Serial.print("INFO source=");Serial.print(externalSong?"uploaded":"none");
-   Serial.print(" size=");Serial.print(trackSize);
-   Serial.print(" active=");Serial.print(externalSong?activePath:"none");
-   Serial.print(" fs=");Serial.println(fsOK?"OK":"UNAVAILABLE");
- }else if(!strcmp(line,"LIST")){listFiles();}
- else if(!strcmp(line,"STATUS")){Serial.print("STATUS playing=");Serial.print(playbackEnabled?1:0);Serial.println(" putack=0 model=RP2350 fw=Rev7.4 gd3=1 partmute=1 playinfo=1 btmanage=0 getack=0");Serial.println("OK STATUS");}
- else if(!strncmp(line,"SELECT ",7)){
-   const char *name=line+7;
-   if(!safeName(name)){Serial.println("ERR NAME");return;}
-   char path[64];snprintf(path,sizeof(path),"/%s",name);
-   if(!LittleFS.exists(path)){Serial.println("ERR NOT FOUND");return;}
-   requestTrack(name,true);
- }else if(!strncmp(line,"DELETE ",7)){
-   const char *name=line+7;
-   if(!safeName(name)){Serial.println("ERR NAME");return;}
-   char path[64];snprintf(path,sizeof(path),"/%s",name);
-   if(!strcmp(path,activePath)&&externalSong){enterWait();setTitle("MSoniX");}
-   if(!gd3Invalidate(String(path))){Serial.println("ERR DELETE CACHE");return;}
-   if(LittleFS.remove(path)){refreshTracks();Serial.println("OK DELETE");}else Serial.println("ERR DELETE");
- }else if(!strncmp(line,"REPEAT ",7)){
-  const char *mode=line+7;if(!strcmp(mode,"ONE"))repeatMode=0;else if(!strcmp(mode,"ALL"))repeatMode=1;else if(!strcmp(mode,"OFF"))repeatMode=2;else {Serial.println("ERR REPEAT");return;}Serial.println("OK REPEAT");
- }else if(!strcmp(line,"STOP")){requestStop(true);}
- else if(!strcmp(line,"PLAY")){if(!externalSong){Serial.println("ERR NO TRACK");return;}stopAudio();resetPlayback();resumeAudio();playbackEnabled=!done;uiMode=UI_PLAY;Serial.println(done?"ERR PLAY":"OK PLAY");}
- 
- else if(!strncmp(line,"LOAD ",5)||!strncmp(line,"PUT ",4)){
-   unsigned long sz=0,crc=0;
-   bool named=!strncmp(line,"PUT ",4);
-   char name[64]={0};
-   if(named){
-     if(sscanf(line+4,"%55s %lu %lx",name,&sz,&crc)!=3 || !safeName(name)){Serial.println("ERR HEADER");return;}
-     snprintf(uploadPath,sizeof(uploadPath),"/%s",name);
-   }else{
-     strcpy(uploadPath,"/track.vgm");
-     if(sscanf(line+5,"%lu %lx",&sz,&crc)!=2){Serial.println("ERR HEADER");return;}
-   }
-   if(sz<18 || sz>4000000UL){Serial.println("ERR HEADER");return;}
-   if(!fsOK){Serial.println("ERR FS: select Flash Size with >=1MB filesystem");return;}
-   if(playbackEnabled){Serial.println("ERR PLAYING STOP FIRST");return;}
-   enterWait();stopAudio();oledReceiving=true;
-   LittleFS.remove("/temp.vgm");
-   FSInfo space;if(!LittleFS.info(space) || sz>space.totalBytes-space.usedBytes){oledReceiving=false;resumeAudio();Serial.println("ERR SPACE");return;}
-   LittleFS.remove("/upload.tmp");
-   uploadFile=LittleFS.open("/upload.tmp","w");
-   if(!uploadFile){oledReceiving=false;resumeAudio();Serial.println("ERR OPEN");return;}
-   uploadRemaining=(uint32_t)sz;expectedCRC=(uint32_t)crc;uploadCRC=0xffffffffu;
-   receiving=true;Serial.println("READY");
- }else Serial.println("ERR CMD");
+ if(!strncmp(line,"GD3GET ",7)){
+  if(playbackEnabled){reply.println("ERR GD3GET BUSY");return;}if(!safeName(line+7)){reply.println("ERR GD3GET ARG");return;}
+  String path=String("/")+(line+7);if(!fsOK||!LittleFS.exists(path)){reply.println("ERR GD3GET NOT_FOUND");return;}gd3Send(path,"GD3");reply.println("OK GD3GET");return;
+ }
+ if(!strncmp(line,"SELECT ",7)||!strncmp(line,"DELETE ",7)){
+  bool sel=line[0]=='S';const char *verb=sel?"SELECT":"DELETE";const char *name=line+7;
+  if(!fsOK){reply.printf("ERR %s FS\n",verb);return;}
+  if(!safeName(name)){reply.printf("ERR %s ARG\n",verb);return;}
+  char path[64];snprintf(path,sizeof(path),"/%s",name);
+  if(!LittleFS.exists(path)){reply.printf("ERR %s NOT_FOUND\n",verb);return;}
+  if(sel){requestTrack(name,true,false);return;}
+  if(playbackEnabled){reply.println("ERR DELETE BUSY");return;}
+  if(!gd3Invalidate(String(path))){reply.println("ERR DELETE CACHE");return;}
+  if(LittleFS.remove(path)){if(trackGen&&!strcmp(path,activePath)){enterWait();trackGen=selectedSize=0;setTitle("MSoniX");sendTrack();}refreshTracks();reply.println("OK DELETE");}else reply.println("ERR DELETE WRITE");return;
+ }
+ if(!strncmp(line,"PUT ",4)){
+  char name[56],sizes[11],crcs[9],extra;unsigned sz=0,crc=0;
+  if(sscanf(line+4,"%55s %10s %8s %c",name,sizes,crcs,&extra)!=3||!safeName(name)||strlen(sizes)>7||!rev8Digits(sizes,strlen(sizes),false,sz)||!rev8Digits(crcs,8,true,crc)||sz<18||sz>4000000){reply.println("ERR PUT ARG");return;}
+  if(!fsOK){reply.println("ERR PUT FS");return;}
+  if(playbackEnabled){reply.println("ERR PUT BUSY");return;}
+  snprintf(uploadPath,sizeof(uploadPath),"/%s",name);enterWait();stopAudio();oledReceiving=true;LittleFS.remove("/upload.tmp");
+  FSInfo space;if(!LittleFS.info(space)||sz>space.totalBytes-space.usedBytes){oledReceiving=false;resumeAudio();reply.println("ERR PUT SPACE");return;}
+  uploadFile=LittleFS.open("/upload.tmp","w");if(!uploadFile){oledReceiving=false;resumeAudio();reply.println("ERR PUT OPEN");return;}
+  uploadRemaining=sz;expectedCRC=crc;uploadCRC=0xffffffffu;uploadLast=millis();receiving=true;reply.println("READY");return;
+ }
+ if(!strncmp(line,"PUTACK ",7)){reply.println("ERR PUTACK UNSUPPORTED");return;}
+ reply.println("ERR CMD");
+}
+static void abortUpload(const char *code){
+ if(uploadRemaining)uploadQuarantine=true;uploadFile.close();LittleFS.remove("/upload.tmp");receiving=false;oledReceiving=false;resumeAudio();reply.printf("ERR PUT %s\n",code);reply.clear();commandEnd=millis();
 }
 void pollUSB(){
+ if(uploadQuarantine){while(Serial.available())Serial.read();return;}
  if(receiving){
-   uint8_t temp[512];
-   size_t available=Serial.available();
-   size_t n=available<sizeof(temp)?available:sizeof(temp);
-   if(n>uploadRemaining)n=uploadRemaining;
-   if(n){
-     n=Serial.readBytes((char*)temp,n);
-     if(uploadFile.write(temp,n)!=n){uploadFile.close();LittleFS.remove("/upload.tmp");receiving=false;oledReceiving=false;resumeAudio();Serial.println("ERR WRITE");return;}
-     uploadCRC=crcUpdate(uploadCRC,temp,n);uploadRemaining-=n;
-   }
-   if(!uploadRemaining){
-     uploadFile.close();receiving=false;oledReceiving=false;
-     if((uploadCRC^0xffffffffu)!=expectedCRC){LittleFS.remove("/upload.tmp");resumeAudio();Serial.println("ERR CRC");return;}
-     File check=LittleFS.open("/upload.tmp","r");
-     bool gz=!strcasecmp(uploadPath+strlen(uploadPath)-4,".vgz");
-     bool valid=check && check.size()>=(gz?18:0x100);
-     if(valid){int c0=check.read(),c1=check.read(),c2=check.read(),c3=check.read();valid=gz?(c0==0x1f && c1==0x8b && c2==8):(c0=='V'&&c1=='g'&&c2=='m'&&c3==' ');}
-     if(check)check.close();
-     if(!valid){LittleFS.remove("/upload.tmp");resumeAudio();Serial.println("ERR FORMAT");return;}
-     if(!gd3Invalidate(String(uploadPath))){LittleFS.remove("/upload.tmp");resumeAudio();Serial.println("ERR CACHE INVALIDATE");return;}
-     LittleFS.remove(uploadPath);
-     if(!LittleFS.rename("/upload.tmp",uploadPath)){resumeAudio();Serial.println("ERR SAVE");return;}
-     strcpy(activePath,uploadPath);
-     setTitle("MSoniX");refreshTracks();resumeAudio();enterWait();Serial.println("OK SAVED");gd3Build(String(uploadPath));
-   }
-   return;
+  uint8_t temp[512];size_t n=Serial.available();if(n>sizeof(temp))n=sizeof(temp);if(n>uploadRemaining)n=uploadRemaining;
+  if(n){n=Serial.readBytes((char*)temp,n);uploadRemaining-=n;if(n)uploadLast=millis();if(uploadFile.write(temp,n)!=n){abortUpload("WRITE");return;}uploadCRC=crcUpdate(uploadCRC,temp,n);}
+  if(millis()-uploadLast>30000){abortUpload("TIMEOUT");return;}
+  if(!uploadRemaining){
+   uploadFile.close();if((uploadCRC^0xffffffffu)!=expectedCRC){abortUpload("CRC");return;}
+   File check=LittleFS.open("/upload.tmp","r");bool gz=!strcasecmp(uploadPath+strlen(uploadPath)-4,".vgz");
+   bool valid=check&&check.size()>=(gz?18:0x40);if(valid){int c0=check.read(),c1=check.read(),c2=check.read(),c3=check.read();valid=gz?(c0==31&&c1==139&&c2==8):(c0=='V'&&c1=='g'&&c2=='m'&&c3==' ');}if(check)check.close();
+   if(!valid){abortUpload("FORMAT");return;}if(!gd3Invalidate(String(uploadPath))){abortUpload("CACHE");return;}
+   // LittleFSのrenameで既存ファイルを置換。先に元ファイルを削除しない。
+   if(!LittleFS.rename("/upload.tmp",uploadPath)){abortUpload("SAVE");return;}
+   receiving=false;oledReceiving=false;resumeAudio();reply.println("OK SAVED");reply.clear();
+   if(trackGen&&!strcmp(activePath,uploadPath)){trackGen=selectedSize=0;setTitle("MSoniX");sendTrack();}
+   refreshTracks();gd3Build(String(uploadPath));commandEnd=millis();
+  }return;
  }
+ inputLine.expire();
  while(Serial.available()){
-   int ch=Serial.read();
-   if(ch=='\n'||ch=='\r'){
-     if(cmdLen){cmdLine[cmdLen]=0;handleCommand(cmdLine);commandEnd=millis();cmdLen=0;}
-     if(receiving)break;
-   }else if(cmdLen<sizeof(cmdLine)-1)cmdLine[cmdLen++]=(char)ch;
-   else cmdLen=0;
+  int c=Serial.read();int result=inputLine.feed(c);if(c!='\n')continue;
+  cancelOutput();reply.clear();
+  if(result<0)reply.println("ERR LINE LENGTH");
+  else if(result>0){const char *cmd=rev8Unwrap(inputLine.data);if(!cmd)reply.println("ERR LINE ARG");else if(inputLine.cr&&!strncmp(cmd,"PUT ",4))reply.println("ERR PUT ARG");else handleCommand(cmd);}
+  inputLine.reset();commandEnd=millis();if(receiving)break;reply.clear();
  }
 }
 void sccWrite(uint8_t port,uint8_t a,uint8_t v){
-  switch(port){
-    case 0: SCC_writeReg(scc,a,v); break;
-    case 1: if(a<10) SCC_writeReg(scc,0xc0+a,v); break;
-    case 2: if(a<5) SCC_writeReg(scc,0xd0+a,v); break;
-    case 3: SCC_writeReg(scc,0xe1,v); break;
-    case 4: SCC_writeReg(scc,0xe2,v); break;
-    case 5: if(a<32) SCC_writeReg(scc,0x80+a,v); break;
-  }
+  // ESP32 Rev.8.0dで実機確認されたSCC/SCC+のVGMマッピング。
+  vgmSccWrite(scc,port,a,v);
 }
-bool need(uint32_t n){if(pos+n<=trackSize)return true;done=true;return false;}
+bool need(uint32_t n){if(pos<=trackSize && n<=trackSize-pos)return true;done=true;streamError=true;return false;}
 void commands(){
   // Guard against malformed VGMs with no wait commands (avoids an infinite loop).
   uint32_t commandsWithoutWait=0;
   while(!waitSamples&&!done){
-    if(++commandsWithoutWait>65536){done=true;Serial.println("ERR VGM NO WAIT");return;}
+    if(++commandsWithoutWait>65536){done=true;streamError=true;return;}
     if(pos>=trackSize){
       if(loopPosition && (!streaming || checkpoint)){if(streaming)gzState=gzLoop;pos=loopPosition;++telemetryLoops;}
       else {done=true;playbackEnabled=false;}
@@ -598,7 +597,7 @@ void commands(){
       if(loopPosition && (!streaming || checkpoint)){if(streaming)gzState=gzLoop;pos=loopPosition;++telemetryLoops;}
       else {done=true;playbackEnabled=false;}
     }
-    else {done=true;Serial.print("Unsupported command: ");Serial.println(c,HEX);Serial.print("VGM error offset=0x");Serial.println(pos-1,HEX);}
+    else {done=true;streamError=true;}
   }
 }
 void setup(){
@@ -606,7 +605,7 @@ void setup(){
  pinMode(ENC_A,INPUT_PULLUP);pinMode(ENC_B,INPUT_PULLUP);
  pinMode(ENC_SW,INPUT_PULLUP);pinMode(BTN_BACK,INPUT_PULLUP);pinMode(BTN_CONFIRM,INPUT_PULLUP);
  fsOK=LittleFS.begin();
- if(fsOK){LittleFS.remove("/temp.vgm");LittleFS.remove(gd3Temp);}
+ if(fsOK){LittleFS.remove("/temp.vgm");LittleFS.remove(gd3Temp);LittleFS.remove("/upload.tmp");volume.restore();}setVolume(volume.load());pcmVolume.reset(volume.load());
  fm=OPLL_new(3579545,RATE);
  psg=PSG_new(1789773,RATE);
  scc=SCC_new(3579545,RATE);
@@ -621,29 +620,57 @@ void setup(){
  wallStart=millis();
 }
 // 送信可能な場合のみ通知する。転送中・コマンド処理中は送信しない。
-static bool canNotify(){return Serial && !receiving && !pendingUsb && !cmdLen && !Serial.available() && millis()-commandEnd>=30;}
+static bool canNotify(){return Serial && !receiving && !uploadQuarantine && !pendingUsb && !inputLine.len && !inputLine.bad && !Serial.available() && millis()-commandEnd>=30;}
+static void pumpOutput(){
+ if(!Serial){txLen=txPos=0;return;}
+ if(receiving||pendingUsb||txPos>=txLen)return;
+ if(Serial.available() && (!txPos||txBuffer[txPos-1]=='\n'))return;
+ int room=Serial.availableForWrite();if(room<=0)return;size_t n=txLen-txPos;if(n>(size_t)room)n=room;if(n>64)n=64;
+ for(size_t i=0;i<n;i++)if(txBuffer[txPos+i]=='\n'){n=i+1;break;}
+ txPos+=Serial.write((const uint8_t*)txBuffer+txPos,n);
+}
 static void pumpTelemetry(){
- if(!telemetryEnabled || !canNotify())return;
- uint32_t now=millis();if(now-telemetryLast<telemetryPeriod)return;
- telemetryLast=now;
- char out[112];bool running=playbackEnabled && !done;
- int n=snprintf(out,sizeof(out),"PLAYINFO %u %lu %lu ",running?1u:0u,
-  (unsigned long)(uint64_t(frames)*1000/RATE),(unsigned long)telemetryLoops);
- if(n<0 || n+69>=(int)sizeof(out))return;
+ if(!telemetryEnabled||!canNotify()||txPos<txLen||millis()-telemetryLast<telemetryPeriod)return;
+ telemetryLast=millis();bool running=playbackEnabled&&!done;
+ unsigned effective=running?partMute:0,so=running?solo:0,base=so?savedMute:effective;
+ unsigned state=running?(fading?2:1):streamError?4:0;
+ unsigned flags=(trackGen?1:0)|(running&&oledRhythm?2:0)|(running?4:0)|(metersEnabled?8:0);
+ int n=snprintf(txBuffer,sizeof(txBuffer),"P %04X %08lX %u %02X %08lX %08lX %02u %u %05X %05X %02u ",unsigned(++pseq),(unsigned long)trackGen,state,flags,(unsigned long)(trackGen?uint64_t(frames)*1000/RATE:0),(unsigned long)(trackGen?telemetryLoops:0),unsigned(volume.load()),repeatMode==2?0u:repeatMode==0?1u:2u,base,effective,so);
  const char hex[]="0123456789ABCDEF";
- for(unsigned c=0;c<17;c++){
-  uint32_t v=running?telemetryPeak[c]:0;if(v>65535u)v=65535u;
-  for(int shift=12;shift>=0;shift-=4)out[n++]=hex[(v>>shift)&15];
- }
- out[n++]='\n';
- if(Serial.availableForWrite()>=n)Serial.write((const uint8_t*)out,n);
- memset(telemetryPeak,0,sizeof(telemetryPeak));
+ for(unsigned c=0;c<17;c++){uint32_t v=running&&!(effective&(1u<<c))?telemetryPeak[c]:0;if(v>65535u)v=65535u;for(int shift=12;shift>=0;shift-=4)txBuffer[n++]=hex[(v>>shift)&15];}
+ txBuffer[n++]='\n';txPos=0;txLen=n;memset(telemetryPeak,0,sizeof(telemetryPeak));
+}
+static void scheduleDiagnostics(){
+ if(!debugLogs||!canNotify()||txPos<txLen||millis()-debugLast<debugPeriod)return;
+ uint32_t dt=millis()-debugLast,heap=rp2040.getFreeHeap();if(!heapMin||heap<heapMin)heapMin=heap;++diagN;diagUnderTotal+=under;
+ char pk[16]="NA",cl[16]="NA";if(blocks){snprintf(pk,sizeof(pk),"%lu",(unsigned long)peak);snprintf(cl,sizeof(cl),"%lu",(unsigned long)clipped);}
+ int n=snprintf(txBuffer,sizeof(txBuffer),
+ "D A ep=%lu n=%lu g=%lu dt_ms=%lu frames=256 blocks=%lu sum_us=%llu max_us=%lu miss=%lu peak=%s clip=%s\n"
+ "D B ep=%lu n=%lu g=%lu under=%lu under_total=%lu missing_frames=NA partial=%lu buf_cfg=65536 buf_now=NA\n"
+ "D M ep=%lu n=%lu g=%lu heap_free=%lu heap_total=%lu heap_min=%lu heap_largest=NA\n"
+ "D T ep=%lu n=%lu g=%lu wall_ms=%lu\n",
+ (unsigned long)diagEpoch,(unsigned long)diagN,(unsigned long)trackGen,(unsigned long)dt,(unsigned long)blocks,(unsigned long long)work,(unsigned long)maxWork,(unsigned long)misses,pk,cl,
+ (unsigned long)diagEpoch,(unsigned long)diagN,(unsigned long)trackGen,(unsigned long)under,(unsigned long)diagUnderTotal,(unsigned long)partial,
+ (unsigned long)diagEpoch,(unsigned long)diagN,(unsigned long)trackGen,(unsigned long)heap,(unsigned long)rp2040.getTotalHeap(),(unsigned long)heapMin,
+ (unsigned long)diagEpoch,(unsigned long)diagN,(unsigned long)trackGen,(unsigned long)(trackGen?millis()-wallStart:0));
+ txPos=0;txLen=n>0&&n<(int)sizeof(txBuffer)?n:0;clearInterval();
+}
+// 曲内ループはminizのチェックポイントを維持。曲末のみリピートを適用。
+static void pollRepeat(){
+ if(!trackGen||!done||streamError||!externalSong||fading||repeatMode==2)return;
+ char name[56];strcpy(name,activePath+1);
+ if(repeatMode==1&&uiTrackCount){unsigned i=0;for(;i<uiTrackCount;i++)if(!strcmp(name,trackNames[i]))break;strcpy(name,trackNames[i==uiTrackCount?0:(i+1)%uiTrackCount]);}
+ requestTrack(name,false,false);
 }
 void loop(){
  pollUSB();
  if(!receiving)pollControls();
+ if(!receiving&&!pendingUsb)pollRepeat();
  if(!audioActive){delay(1);return;}
- static uint32_t buf[BLOCK];uint32_t start=micros();
+ static uint32_t buf[BLOCK];
+ const bool measure=debugLogs&&playbackEnabled&&!done&&!receiving;
+ uint32_t start=measure?micros():0;
+ const int32_t volumeTarget=PCMVolume::target(volume.load());
  uint32_t channelPeak[17]={0};
  const uint32_t mute=partMute;
  fm->output_mute=(mute&511u)|((mute&64u)<<3)|((mute&128u)<<3)|((mute&128u)<<4)|((mute&256u)<<4)|((mute&256u)<<5);
@@ -680,15 +707,13 @@ void loop(){
    if(waitSamples)--waitSamples;++frames;
   }
   // Linear master volume with ~10 ms smoothing; audio mix ratios unchanged.
-  const int32_t target=(int32_t(uiVolume)*65536)/99;
-  gainQ16+=(target-gainQ16)/441;
-  v=int32_t((int64_t(v)*gainQ16)>>16);
+  v=pcmVolume.apply(v,volumeTarget);
   if(fading){
    v=int32_t(int64_t(v)*fadeLeft/FADE_SAMPLES);
    if(fadeLeft && !--fadeLeft)playbackEnabled=false;
   }
-  uint32_t a=v<0?-v:v;if(a>peak)peak=a;
-  if(v>32767){v=32767;++clipped;}if(v< -32768){v=-32768;++clipped;}
+  if(measure){uint32_t a=v<0?-v:v;if(a>peak)peak=a;}
+  if(v>32767){v=32767;if(measure)++clipped;}if(v< -32768){v=-32768;if(measure)++clipped;}
   uint32_t u=uint16_t(v);buf[i]=(u<<16)|u;
  }
  if(done){if(fading)fadeLeft=0;playbackEnabled=false;}
@@ -701,35 +726,24 @@ void loop(){
  for(int c=0;c<17;c++){
    // Independent visual gains: these do NOT affect the audio mix.
    const uint8_t shift=(c<9) ? 6 : (c<12 ? 7 : 7);
-   meterChannels[c]=meterLevel(channelPeak[c],shift);
-   if(telemetryEnabled && channelPeak[c]>telemetryPeak[c])telemetryPeak[c]=channelPeak[c];
+   meterChannels[c]=metersEnabled?meterLevel(channelPeak[c],shift):0;
+   if(telemetryEnabled && !(mute&(1u<<c)) && channelPeak[c]>telemetryPeak[c])telemetryPeak[c]=channelPeak[c];
  }
  __dmb();
  ++meterSeq; // even: ready
- uint32_t elapsed=micros()-start;work+=elapsed;if(elapsed>maxWork)maxWork=elapsed;++blocks;
+ if(measure){uint32_t elapsed=micros()-start;work+=elapsed;if(elapsed>maxWork)maxWork=elapsed;++blocks;if(elapsed>5804)++misses;}
  // Bulk API is non-blocking: retry until every byte is queued.
  const uint8_t *data=reinterpret_cast<const uint8_t*>(buf);
  size_t sent=0;
  while(audioActive && sent<sizeof(buf)){
   size_t n=i2s.write(data+sent,sizeof(buf)-sent);
   sent+=n;
-  if(sent<sizeof(buf)){if(n)++partial; yield();}
-  if(audioActive && i2s.getUnderflow() && started){++under;++totalUnder;}
+  if(sent<sizeof(buf)){if(n&&measure)++partial; yield();}
+  if(audioActive && i2s.getUnderflow() && started){if(measure)++under;++totalUnder;}
  }
  if(!started && ++startupBlocks>=16 && audioActive){i2s.getUnderflow();started=true;}
- if(millis()-debugLast>=debugPeriod){
-  debugLast=millis();
-  if(debugLogs && blocks && canNotify()){
-   char line[180];
-   int n=snprintf(line,sizeof(line),"sec=%.1f wall=%.1f render64_us=%lu max64_us=%lu peak=%lu clip=%lu under=%lu total_under=%lu partial=%lu\n",frames/44100.0,(millis()-wallStart)/1000.0,(unsigned long)(work/blocks/4),(unsigned long)(maxWork/4),(unsigned long)peak,(unsigned long)clipped,(unsigned long)under,(unsigned long)totalUnder,(unsigned long)partial);
-   if(n>0 && n<(int)sizeof(line) && Serial.availableForWrite()>=n)Serial.write((const uint8_t*)line,n);
-  }
-  work=maxWork=peak=clipped=under=partial=0;
-  // Keep a separate startup state; blocks only measures reporting interval.
-  blocks=0;
- }
  if(fading && !fadeLeft)finishFade();
- pumpTelemetry();
+ scheduleDiagnostics();pumpTelemetry();pumpOutput();
 }
 
 // Arduino-Pico multicore: this runs on Core1, independently of audio loop().
@@ -757,7 +771,7 @@ void loop1(){
  const bool cursorOn=partMode && ((t/125u)%2u==0);
  const uint8_t cursorCh=partCh;
  for(int c=0;c<17;c++){
-  if(oledDone || (mute&(1u<<c))){shown[c]=held[c]=0;continue;}
+  if(oledDone || !metersEnabled || (mute&(1u<<c))){shown[c]=held[c]=0;continue;}
   if(now[c]>=shown[c])shown[c]=now[c];else shown[c]=shown[c]>3?shown[c]-3:0;
   if(shown[c]>=held[c]){held[c]=shown[c];holdUntil[c]=t+1000;}
   else if((int32_t)(t-holdUntil[c])>=0)held[c]=held[c]>2?held[c]-2:0;

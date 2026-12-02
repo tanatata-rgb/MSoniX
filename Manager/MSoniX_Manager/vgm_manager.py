@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""MSoniX Manager Rev.6.9a — MGS conversion and USB CDC/LittleFS manager."""
+"""MSoniX Manager Rev.8.0b — MGS conversion and USB CDC/LittleFS manager."""
 from collections import deque
+from rev8_protocol import parse_playinfo, parse_track, parse_diag, parse_tagged, validate_status
+from diagnostics import DiagnosticsWindow
 import gzip
 import json
 import os
@@ -30,27 +32,8 @@ FADE_SECONDS = 10
 INFINITE_CAP = 3600
 
 
-def parse_playinfo(line):
-    m = re.fullmatch(r'PLAYINFO ([01]) (\d+) (\d+) ([0-9a-fA-F]{68})', line)
-    if not m: return None
-    running, ms, loops, data = m.groups()
-    return (time.monotonic(), int(running), int(ms), int(loops),
-            tuple(int(data[i:i+4], 16) for i in range(0, 68, 4)))
-
-
-def parse_active_info(line):
-    # INFOにはOK終端がない。ファイル名は既存の安全な名前だけ採用する。
-    match = re.search(r'\bactive=([^\s]*)', line)
-    name = match.group(1).lstrip('/') if match else ''
-    return name if VALID.fullmatch(name) else None
-
-
-def parse_part_state(line):
-    m = re.fullmatch(r'MUTESTATE ([0-9a-fA-F]{5}) ([0-9a-fA-F]{5}) (\d+)', line)
-    if not m: return None
-    base, effective, solo = int(m[1],16), int(m[2],16), int(m[3])
-    if base > 0x1ffff or effective > 0x1ffff or solo > 17: return None
-    return base, effective, solo
+class DeviceCommandError(RuntimeError):
+    """本体から受信した確定ERR。通信途絶とは区別する。"""
 
 
 class PortSession:
@@ -65,12 +48,28 @@ class PortSession:
         self.serial.rts = False
         self.serial.port = port
         self.serial.open()
-        self.responses = queue.Queue()
+        self.responses = queue.Queue(maxsize=4096)
+        self.request_number = 0
+        self.request_id = None
+        self.track = None
+        self.track_tags = {}
+        self.track_lock = threading.Lock()
+        self.diag_lock = threading.Lock()
+        self.diag_rows = deque(maxlen=3600)
+        self.raw_diag = deque(maxlen=12000)
+        self.bytes_rx = self.bytes_tx = 0
+        self.response_ms = None
+        self.response_history=deque(maxlen=1024)
+        self.capacity = None
+        self.file_count = None
+        self.transfer_rate = None
+        self.diag_caps = {}
+        self.diag_enabled = None
+        self.session_start = time.monotonic()
         self.rx_callback = rx_callback
         self.closing = threading.Event()
         self.read_error = None
         self.telemetry = None
-        self.pending_track_tag = None
         self.list_pending = False
         self.telemetry_rx = 0
         self.telemetry_bad = 0
@@ -88,84 +87,103 @@ class PortSession:
         # Opening a serial port can take a moment on Windows/USB CDC.
         time.sleep(0.8)
 
+    def start_request(self, cmd):
+        # 単一の操作ワーカーから呼ぶ。転送終端まで同じIDを維持。
+        if self.request_number >= 65535:
+            raise RuntimeError('要求ID上限：再接続してください')
+        if self.read_error:
+            raise RuntimeError(self.read_error)
+        self.discard_responses()
+        self.request_number += 1
+        self.request_id = f'{self.request_number:04X}'
+        raw = f'@{self.request_id} {cmd}\n'.encode('utf-8')
+        if len(raw) > 160 or '\n' in cmd or '\r' in cmd or '\x00' in cmd:
+            raise ValueError('コマンド長/制御文字')
+        self.write(raw)
+        return time.monotonic()
+
+    def write(self, data):
+        n = self.serial.write(data)
+        self.bytes_tx += n
+        if n != len(data): raise RuntimeError('シリアル送信サイズ不一致')
+        return n
+
     def _read_loop(self):
-        pending = bytearray()
-        gd3_pending = None
+        pending = bytearray(); dropping = False
         while not self.closing.is_set():
             try:
-                # readline の1バイトずつの読み取りを避け、OS受信バッファをまとめて読む。
                 raw = self.serial.read(min(65536, max(1, self.serial.in_waiting)))
+                self.bytes_rx += len(raw)
             except Exception as exc:
                 if not self.closing.is_set():
-                    self.read_error = str(exc)
-                    self.rx_callback(f'[シリアル切断] {exc}')
+                    self.read_error = str(exc); self.rx_callback(f'[シリアル切断] {exc}')
                 break
-            if not raw:
-                continue
-            if self.binary_remaining:
-                n = min(len(raw), self.binary_remaining)
-                self.binary_data.extend(raw[:n]); self.binary_remaining -= n
-                raw = raw[n:]
-                if not self.binary_remaining: self.binary_ready.set()
-                if not raw: continue
-            pending.extend(raw)
-            parts = pending.split(b'\n')
-            pending = bytearray(parts.pop())
-            if len(pending) > 65536: pending.clear()
-            latest = None
-            count = 0
+            if not raw: continue
+            # GETACKはRev.8.0b未実装。将来の専用バイナリ受信は別途定義。
+            if dropping:
+                _, sep, raw = raw.partition(b'\n')
+                if not sep: continue
+                dropping = False
+            pending.extend(raw); parts = pending.split(b'\n'); pending = bytearray(parts.pop())
+            if len(pending)>32768: pending.clear(); dropping=True; self.telemetry_bad+=1
+            latest = None; count = 0
             for raw_line in parts:
-                if raw_line.startswith(b'PLAYINFO '):
-                    self.telemetry_rx += 1
-                    sample = parse_playinfo(raw_line.decode('ascii', 'replace').strip())
-                    if sample is None:
-                        self.telemetry_bad += 1
-                    else:
-                        latest = sample
-                        count += 1
-                    continue
-                line = raw_line.decode('utf-8', 'replace').strip()
+                if len(raw_line)>32768: self.telemetry_bad+=1; continue
+                try: line = raw_line.decode('utf-8').rstrip('\r')
+                except UnicodeDecodeError: self.telemetry_bad+=1; continue
                 if not line: continue
-                if line.startswith('MUTESTATE '):
-                    self.part_state = parse_part_state(line)
-                if line.startswith('GD3PLAY '):
-                    gd3_pending = parse_line(line)
-                    self.pending_track_tag = gd3_pending
-                elif line.startswith('ERR'):
-                    gd3_pending = None
-                    self.pending_track_tag = None
-                elif line in ('OK SELECT PLAY','OK PLAY') and gd3_pending:
-                    self.rx_callback('GD3COMMIT '+json.dumps(gd3_pending,ensure_ascii=False))
-                    gd3_pending = None
-                elif line.startswith('OK '): gd3_pending = None
-                if line == 'MSoniX ESP32 ready / Manager / m=toggle meters':
-                    self.ready_count += 1
-                    latest = None
-                    self.telemetry = None
-                if not line.startswith(('BTEVENT ', 'sec=', 'AUDIO ', 'BTDIAG ', 'SCC HQ4', 'Unsupported command:')):
-                    self.responses.put_nowait(line)
+                req, body = parse_tagged(line)
+                if req is not None and req != self.request_id:
+                    self.rx_callback('[遅延応答] '+line); continue
+                if req is None and body.startswith('P '):
+                    self.telemetry_rx+=1; sample=parse_playinfo(body)
+                    if sample is None: self.telemetry_bad+=1
+                    else: latest=sample; count+=1
+                    continue
+                if req is None and body.startswith('D '):
+                    row=parse_diag(body)
+                    with self.diag_lock:
+                        self.raw_diag.append(body)
+                        if row: self.diag_rows.append((time.monotonic(),row))
+                    if row is None: self.telemetry_bad+=1
+                    self.rx_callback(body); continue
+                if body.startswith('TRACK '):
+                    track=parse_track(body)
+                    if track is not None: self.track=track
+                if req is None and body.startswith('GD3PLAY '):
+                    _, _, rest=body.partition(' '); gen, _, payload=rest.partition(' ')
+                    try: gen=int(gen,16)
+                    except ValueError: gen=-1
+                    tag=parse_line('GD3 '+payload)
+                    if gen>0 and tag:
+                        with self.track_lock:
+                            if len(self.track_tags)>=8: self.track_tags.pop(next(iter(self.track_tags)),None)
+                            self.track_tags[gen]=tag
+                if req is None and body.startswith('READY model='):
+                    self.ready_count+=1; latest=None; self.telemetry=None; self.track=None; self.part_state=None; self.diag_enabled=None; self.request_id=None
+                    with self.track_lock: self.track_tags.clear()
+                    with self.diag_lock: self.diag_rows.clear(); self.raw_diag.clear()
+                if req is not None:
+                    try: self.responses.put_nowait((req,body))
+                    except queue.Full: self.read_error='応答キュー上限超過'; return
                 self.rx_callback(line)
-            # 受信バッチ内でも最新の1件だけ公開。GUIイベントは発行しない。
             if latest is not None:
-                self.telemetry_batch += count - 1
-                self.telemetry = latest
+                self.telemetry_batch+=count-1; self.part_state=(latest.mute,latest.effective,latest.solo)
+                self.telemetry=latest
 
     def discard_responses(self):
         while True:
-            try:
-                self.responses.get_nowait()
-            except queue.Empty:
-                return
+            try: self.responses.get_nowait()
+            except queue.Empty: return
 
     def next_response(self, timeout):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if self.read_error:
-                raise RuntimeError(f'シリアル受信エラー: {self.read_error}')
+        deadline=time.monotonic()+timeout
+        while time.monotonic()<deadline:
+            if self.read_error: raise RuntimeError(f'シリアル受信エラー: {self.read_error}')
             try:
-                return self.responses.get(timeout=min(0.2, max(0.001, deadline-time.monotonic())))
-            except queue.Empty:
-                pass
+                req,body=self.responses.get(timeout=min(.2,max(.001,deadline-time.monotonic())))
+                if req==self.request_id:return body
+            except queue.Empty: pass
         raise TimeoutError('本体からの応答待ちがタイムアウトしました')
 
     def close(self):
@@ -179,7 +197,7 @@ class PortSession:
 class App:
     def __init__(self, root):
         self.root = root
-        root.title('MSoniX Manager Rev.6.9a')
+        root.title('MSoniX Manager Rev.8.0b')
         root.geometry('1080x740')
         root.minsize(860, 650)
         self.events = queue.Queue()
@@ -338,7 +356,23 @@ class App:
 
         timing = ttk.Frame(root, padding=(10, 0, 10, 4)); timing.pack(fill='x')
         ttk.Label(timing, textvariable=self.play_label).pack(anchor='w')
-        ttk.Button(timing, text='■ 停止', command=lambda: self.run(self.simple, 'STOP')).pack(side='right')
+        self.volume_value=tk.StringVar(value='--')
+        self.volume_pending=None; self.volume_sent_at=0.; self.volume_last_sent=None; self.volume_session=None; self.volume_sync=False
+        self.volume_confirm_until=0.; self.volume_drag=False
+        ttk.Button(timing,text='診断 / Bench',command=self.open_diagnostics).pack(side='right',padx=5)
+        ttk.Label(timing,textvariable=self.volume_value,width=4).pack(side='right')
+        self.volume_slider=ttk.Scale(timing,from_=0,to=99,length=135,command=self.volume_change,state='disabled')
+        self.volume_slider.pack(side='right',padx=4)
+        self.volume_slider.bind('<ButtonPress-1>',lambda e:setattr(self,'volume_drag',True),add='+')
+        self.volume_slider.bind('<ButtonRelease-1>',lambda e:setattr(self,'volume_drag',False),add='+')
+        ttk.Label(timing,text='VOL').pack(side='right')
+        self.diagnostics=None
+        self.repeat_var=tk.StringVar(value='OFF')
+        self.repeat_combo=ttk.Combobox(timing,textvariable=self.repeat_var,values=('OFF','ONE','ALL'),width=5,state='disabled')
+        self.repeat_combo.pack(side='right',padx=3);self.repeat_combo.bind('<<ComboboxSelected>>',self.repeat_change)
+        root.after(50,self.volume_tick)
+        ttk.Button(timing, text='▶ 再生', command=lambda: self.run(self.simple, 'M P')).pack(side='right')
+        ttk.Button(timing, text='■ 停止', command=lambda: self.run(self.simple, 'M X')).pack(side='right')
         self.progress = ttk.Progressbar(timing, maximum=100); self.progress.pack(side='left', fill='x', expand=True)
         cmdrow = ttk.Frame(root, padding=(10, 0, 10, 4)); cmdrow.pack(fill='x')
         ttk.Checkbutton(cmdrow, text='シリアルモニター', variable=self.monitor, command=self.toggle_monitor).pack(side='left', padx=8)
@@ -388,8 +422,8 @@ class App:
 
     @staticmethod
     def has_btname(fields):
-        # 07B以降は機能フラグ、07Aのみ旧版判定を使用する。
-        return fields.get('model') == 'ESP32' and (fields.get('btname') == '1' or fields.get('fw') == 'BT-Lite07A')
+        # Rev.8はSTATUSの能力フラグのみを使用する。
+        return fields.get('model') == 'ESP32' and fields.get('btname') == '1'
 
     @staticmethod
     def validate_btname(name):
@@ -481,7 +515,7 @@ class App:
         ser=self.get_session(port)
         if ser.capabilities.get('mode') != 'BTSETUP':
             if ser.capabilities.get('btsetup') != '1': raise RuntimeError('設定モード非対応')
-            self.command(ser,'STOP','OK STOP'); self.events.put(('active',None))
+            self.command(ser,'M X','OK M'); self.events.put(('active',None))
             self.cleanup_temp(port,ser)
             self.command(ser,'PLAYINFO OFF','OK PLAYINFO OFF')
             try: self.command(ser,'BTSETUP','OK BTSETUP REBOOT')
@@ -565,7 +599,7 @@ class App:
     def set_btname(self, port, name):
         ser = self.get_session(port)
         if not self.has_btname(ser.capabilities): raise RuntimeError('BTNAME非対応機種')
-        self.command(ser, 'STOP', 'OK STOP')
+        self.command(ser, 'M X', 'OK M')
         self.events.put(('active', None))
         self.cleanup_temp(port, ser)
         self.command(ser, 'PLAYINFO OFF', 'OK PLAYINFO OFF')
@@ -610,7 +644,8 @@ class App:
         try:
             info = self.command(ser, 'STATUS', 'OK STATUS')
             fields = dict(re.findall(r'(\w+)=([^\s]+)', ' '.join(info)))
-            if not self.has_btname(fields) or fields.get('playinfo') != '1':
+            validate_status(fields)
+            if not self.has_btname(fields) or fields.get('p') != '1':
                 raise RuntimeError('再起動後の機種・機能確認に失敗')
             ser.capabilities = fields
             self.read_btname(ser)
@@ -769,7 +804,7 @@ class App:
 
     def download_files(self,port,folder,names):
         ser=self.get_session(port)
-        self.command(ser,'STOP','OK STOP'); self.events.put(('active',None)); self.cleanup_temp(port,ser)
+        self.command(ser,'M X','OK M'); self.events.put(('active',None)); self.cleanup_temp(port,ser)
         if ser.playinfo_supported: self.command(ser,'PLAYINFO OFF','OK PLAYINFO OFF')
         try:
             for name in names:
@@ -933,6 +968,7 @@ class App:
             if not self.port.get():
                 messagebox.showwarning('ポート未選択', 'COMポートを選択してください')
                 return
+            if cmd=='FORMAT' and not messagebox.askyesno('ストレージ初期化','未マウントのFlashを初期化します。保存データが失われる可能性があります。実行しますか？'):return
             self.run(self.raw, cmd)
             # 連続する同一コマンドは履歴に重複登録しない。
             if not self.raw_history or self.raw_history[-1] != cmd:
@@ -975,10 +1011,8 @@ class App:
                 return self.read_btname(ser)
             if cmd.startswith('BTNAME '):
                 return self.set_btname(port, self.validate_btname(cmd[7:]))
-        ser.discard_responses()
-        ser.serial.write((cmd + '\n').encode('utf-8' if cmd.startswith('BTNAME ') else 'ascii'))
-        # 応答のない m なども許容する。受信は単一リーダーに任せる。
-        time.sleep(0.35)
+        if cmd.split()[0] in ('PUT','PUTACK'): raise RuntimeError('この操作は専用画面またはシリアルモニターで実行してください')
+        self.command(ser, cmd, 'OK ', timeout=90 if cmd.startswith('SELECT ') else 8)
 
     def toggle_debug(self):
         if self.busy or not self.port.get():
@@ -989,7 +1023,9 @@ class App:
     def set_debug(self, port, enabled):
         cmd = 'DEBUG ON' if enabled else 'DEBUG OFF'
         try:
-            self.command(self.get_session(port), cmd, 'OK DEBUG')
+            ser=self.get_session(port)
+            self.command(ser, cmd, 'OK DEBUG')
+            ser.diag_enabled=enabled
             self.log(cmd + ' OK')
             self.events.put(('debug', enabled))
         except Exception:
@@ -1040,12 +1076,51 @@ class App:
         for i in range(17):
             if i in (6,9,12): x+=12
             if x<=event.x<x+step:
-                cmd=f'SOLO {i+1}' if event.num==3 else f'MUTE TOGGLE {1<<i:x}'
+                cmd=f'M S{0 if ser.part_state and ser.part_state[2]==i+1 else i+1:02d}' if event.num==3 else f'M T{1<<i:05X}'
                 self.run(self.part_send,ser,cmd); return
             x+=step
 
     def part_send(self, port, ser, cmd):
-        if self.session is ser: self.command(ser,cmd,'OK MUTE',timeout=2)
+        if self.session is ser: self.command(ser,cmd,'OK M',timeout=2)
+
+    def open_diagnostics(self):
+        if self.diagnostics and self.diagnostics.window.winfo_exists(): self.diagnostics.window.lift(); return
+        self.diagnostics=DiagnosticsWindow(self)
+
+    def volume_change(self,value):
+        if self.volume_sync:return
+        ser=self.session
+        if ser and ser is self.volume_session and ser.telemetry and not ser.read_error:
+            self.volume_pending=round(float(value));self.volume_value.set(str(self.volume_pending))
+
+    def volume_send(self, port, ser, value):
+        if self.session is ser:self.command(ser,f'M V{value:02d}','OK M',timeout=2)
+
+    def repeat_change(self,event=None):
+        if not self.busy and self.session:
+            self.run(self.volume_or_repeat,self.session,'M R'+str(('OFF','ONE','ALL').index(self.repeat_var.get())),quiet=True)
+
+    def volume_or_repeat(self, port, ser, cmd):
+        if self.session is ser:self.command(ser,cmd,'OK M',timeout=2)
+
+    def volume_tick(self):
+        ser=self.session;now=time.monotonic()
+        if ser is not self.volume_session:
+            self.volume_session=ser;self.volume_pending=None;self.volume_drag=False;self.volume_last_sent=None;self.volume_confirm_until=0
+        sample=ser.telemetry if ser and ser.port==self.port.get() and not ser.read_error and ser.capabilities.get('m')=='1' else None
+        fresh=sample and now-sample[0]<1.5
+        self.volume_slider.configure(state='normal' if fresh else 'disabled');self.repeat_combo.configure(state='readonly' if fresh else 'disabled')
+        if fresh:
+            if self.volume_pending is not None and not self.busy and now-self.volume_sent_at>=.05:
+                value=self.volume_pending;self.volume_pending=None
+                if value!=sample.volume or self.volume_last_sent is not None and value!=self.volume_last_sent:
+                    self.volume_sent_at=now;self.volume_last_sent=value;self.volume_confirm_until=now+.5
+                    self.run(self.volume_send,ser,value,quiet=True)
+            if not self.busy and self.volume_pending is None and not self.volume_drag and now>=self.volume_confirm_until:
+                self.volume_sync=True;self.volume_slider.set(sample.volume);self.volume_sync=False;self.volume_value.set(str(sample.volume));self.repeat_var.set(('OFF','ONE','ALL')[sample.repeat])
+        else:
+            self.volume_pending=None;self.volume_value.set('--')
+        self.root.after(50,self.volume_tick)
 
     def draw_meter(self):
         now = time.monotonic()
@@ -1059,6 +1134,18 @@ class App:
         running = fresh and sample[1]
         new = fresh and sample is not self.last_sample
         if new:
+            track=ser.track
+            if sample.gen and track and track[0]==sample.gen:
+                name=track[1] if running else None
+                with ser.track_lock:tag=ser.track_tags.pop(sample.gen,None)
+                if tag and tag.get('file','').lstrip('/')==track[1]: self.events.put(('gd3',(ser,{track[1]:tag},False)))
+                if name!=self.active or getattr(self,'_display_gen',None)!=sample.gen:
+                    self._display_gen=sample.gen;self.active=name;self.last_elapsed=None;self.repeats=0
+                    for item in self.tree.get_children(): self.tree.item(item,text=('▶ ' if item==name else '')+item)
+                    self.mark_local();self.remote_selected()
+            elif sample.gen and running and getattr(self,'_display_gen',None)!=sample.gen:
+                self.active=None;self.last_elapsed=None;self.play_label.set('曲情報取得中');self.progress['value']=0
+                for item in self.tree.get_children():self.tree.item(item,text=item)
             self.last_sample = sample
             self.meter_samples += 1
             self.meter_age_ms = int((now-sample[0])*1000)
@@ -1082,12 +1169,12 @@ class App:
         supported = bool(ser and ser.capabilities.get('partmute') == '1')
         state = ser.part_state if supported and running else None
         effective, solo = (state[1],state[2]) if state else (0,0)
-        self._part_groups = [(w*.30,'MUTE TOGGLE 1ff'),(w*.47,'MUTE TOGGLE e00'),(w*.64,'MUTE TOGGLE 1f000'),(w*.85,'MUTE CLEAR')]
+        self._part_groups = [(w*.30,'M T001FF'),(w*.47,'M T00E00'),(w*.64,'M T1F000'),(w*.85,'M C')]
         for k, ((gx,_),text) in enumerate(zip(self._part_groups,('FM','PSG','SCC','全解除'))):
             key=('group',k)
             if key not in items: items[key]=c.create_text(gx,8,text=text,fill='#d4dce5',font=('TkDefaultFont',9))
             c.itemconfigure(items[key],state='normal' if supported else 'hidden')
-        labels = [f'{g}{i+1}' for g,n in [('F',6),('R',3),('P',3),('S',5)] for i in range(n)]
+        labels = ([f'F{i+1}' for i in range(6)]+(['BD','HH','TC'] if fresh and sample.flags&2 else ['F7','F8','F9'])+[f'P{i+1}' for i in range(3)]+[f'S{i+1}' for i in range(5)])
         step = (w-36-3*12)/17; x = 18
         for i,label in enumerate(labels):
             if i in (6,9,12): x += 12
@@ -1110,7 +1197,7 @@ class App:
             x += step
         if 'title' not in items: items['title']=c.create_text(8,5,anchor='nw',fill='#a6b5c4',font=('TkDefaultFont',8))
         c.itemconfigure(items['title'],text='LEVEL  /  '+('LIVE' if fresh else 'WAIT'))
-        if fresh and not running and new and self.active and not self.busy:
+        if fresh and not running and new and not self.busy:
             self.active = None
             self.mark_local()
             for name in self.tree.get_children(): self.tree.item(name, text=name)
@@ -1139,13 +1226,8 @@ class App:
         self.progress['value'] = min(100, pos/total*100) if total else 0
 
     def receive(self, msg):
-        if msg.startswith('GD3COMMIT '):
-            tag = parse_line(msg)
-            if tag and self.session: self.events.put(('gd3',(self.session,{tag['file'].lstrip('/'):tag},False)))
-            return
         if msg.startswith('BTEVENT connection='): self.bt_dirty.set()
-        match = re.match(r'^sec=([0-9.]+).*render64_us=', msg)
-        if match: self.debug_time = (time.monotonic(), float(match.group(1)))
+        if msg=='VOLUME_SAVE_ERROR':self.log('音量のFlash保存に失敗：次回の曲切替で再試行')
         if self.monitor_event.is_set():
             # モニター表示だけは古い行を捨ててもよい。応答キューとは別。
             with self.rx_log_lock:
@@ -1387,21 +1469,29 @@ class App:
                             break
                         time.sleep(0.3)
                 fields = dict(re.findall(r'(\w+)=([^\s]+)', ' '.join(info)))
+                validate_status(fields)
                 self.session.capabilities = fields
                 self.events.put(('caps', fields))
                 self.events.put(('device', fields.get('model','機種: 未確認')+' '+fields.get('fw','')))
-                if fields.get('playinfo') == '1':
+                if fields.get('p') == '1':
                     if self.has_btname(fields):
                         self.restore_btname_session(self.session)
                     else:
                         self.command(self.session, 'PLAYINFO ON 200', 'OK PLAYINFO ON')
                         self.session.playinfo_supported = True
-                if fields.get('btmanage') == '1':
-                    self.bt_history(self.session); self.bt_status(self.session)
-                elif self.has_btname(fields):
+                if fields.get('d')=='1':
+                    rows=self.command(self.session,'DIAGCAP','OK DIAGCAP',timeout=3)
+                    self.session.diag_caps={x.split()[1]:x.split()[2] for x in rows if x.startswith('CAP ') and len(x.split())==3}
+                    rows=self.command(self.session,'DEBUG?','OK DEBUG?',timeout=3)
+                    self.session.diag_enabled=any('enabled=1' in x.split() for x in rows)
+                    self.events.put(('debug',self.session.diag_enabled))
+                if self.has_btname(fields):
                     self.read_btname(self.session)
             except Exception as exc:
                 self.log(f'機種確認/PLAYINFO: {exc}')
+                self.session.close(); self.session=None
+                self.events.put(('caps',{}))
+                raise RuntimeError(f'Rev.8接続確認失敗：FW・COMポート・通信仕様を確認してください。\n{exc}') from exc
         return self.session
 
     def ensure_connected(self, port):
@@ -1410,52 +1500,40 @@ class App:
 
     @staticmethod
     def command(ser, cmd, success, timeout=8):
-        ser.discard_responses()
-        ser.serial.write((cmd + '\n').encode('utf-8' if cmd.startswith('BTNAME ') else 'ascii'))
-        deadline = time.monotonic() + timeout
-        lines = []
-        while time.monotonic() < deadline:
-            try:
-                line = ser.next_response(max(0.05, deadline - time.monotonic()))
-            except TimeoutError:
-                break
+        started=ser.start_request(cmd)
+        deadline=time.monotonic()+timeout; lines=[]
+        while time.monotonic()<deadline:
+            try: line=ser.next_response(max(.001,deadline-time.monotonic()))
+            except TimeoutError: break
             lines.append(line)
             if line.startswith('ERR'):
-                raise RuntimeError(line)
+                ser.request_id=None;raise DeviceCommandError(line)
             if line.startswith(success):
+                ser.response_ms=(time.monotonic()-started)*1000
+                if hasattr(ser,"response_history"):
+                    with ser.diag_lock:ser.response_history.append((time.monotonic(),ser.response_ms))
+                if not line.startswith('READY'):ser.request_id=None
                 return lines
+        ser.request_id=None
         raise RuntimeError(f'{cmd}: 応答待ちタイムアウト。通信状態を確認してください。')
 
     def poll_state(self):
-        # 一覧取得とは独立した軽量な状態照会。転送・設定操作には割り込まない。
-        ser = self.session
-        if (not self.busy and ser and not ser.read_error and ser.port == self.port.get()
-                and ser.capabilities.get('playinfo') == '1'
-                and ser.capabilities.get('mode') != 'BTSETUP'):
-            self.run(self.sync_state, ser, quiet=True)
-        self.root.after(1500, self.poll_state)
+        ser=self.session
+        if (not self.busy and ser and not ser.read_error and ser.port==self.port.get()
+                and ser.capabilities.get('p')=='1'):
+            sample=ser.telemetry
+            if sample and time.monotonic()-sample[0]<1.5:
+                if (sample.gen and (not ser.track or ser.track[0]!=sample.gen)) or (ser.list_pending and not sample[1]):
+                    self.run(self.sync_state,ser,quiet=True)
+        self.root.after(500,self.poll_state)
 
     def sync_state(self, port, ser):
         if self.session is not ser: return
-        try:
-            if getattr(ser,"capabilities",{}).get("partmute") == "1":
-                self.command(ser,"MUTE?","OK MUTE",timeout=2)
-            sample = ser.telemetry
-            if not sample or time.monotonic()-sample[0] > 1.5: return
-            if not sample[1]:
-                if ser.list_pending: self.list_remote(port)
-                return
-            lines = self.command(ser, 'INFO', 'INFO ', timeout=2)
-            name = parse_active_info(lines[-1])
-            latest = ser.telemetry
-            if not name or not latest or not latest[1]: return
-            tag = ser.pending_track_tag
-            if tag and tag['file'].lstrip('/') == name:
-                self.events.put(('gd3',(ser,{name:tag},False)))
-                ser.pending_track_tag = None
-            self.events.put(('sync_active',(ser,name)))
-        except Exception as exc:
-            self.log(f'再生状態照会: {exc}')
+        sample=ser.telemetry
+        if not sample or time.monotonic()-sample[0]>1.5:return
+        if sample.gen and (not ser.track or ser.track[0]!=sample.gen):
+            self.command(ser,'TRACK?','OK TRACK?',timeout=2)
+        if ser.list_pending and not sample[1]:self.list_remote(port)
 
     def list_remote(self, port, *, strict=False):
         ser = self.get_session(port)
@@ -1464,7 +1542,7 @@ class App:
             if strict: raise RuntimeError('BT設定モードでは一覧取得できません')
             return
         # 自動再生前の厳密経路は従来通り。通常更新は停止確認を先行する。
-        if not strict and ser.capabilities.get('playinfo') == '1':
+        if not strict and ser.capabilities.get('p') == '1':
             status = self.command(ser, 'STATUS', 'OK STATUS')
             if not any('playing=0' in line.split() for line in status):
                 ser.list_pending = True
@@ -1486,6 +1564,7 @@ class App:
                         files.append((name, int(size)))
                 except ValueError:
                     continue
+        ser.capacity=capacity; ser.file_count=len(files)
         self.events.put(('capacity', capacity))
         self.events.put(('files', files))
         self.log(f'一覧取得: {len(files)}曲')
@@ -1515,14 +1594,16 @@ class App:
     def simple(self, port, cmd):
         had_temp = bool(self.temporary)
         ser = self.get_session(port)
+        if cmd.startswith('SELECT ') and self.temporary and cmd[7:] != self.temporary[1]:
+            self.command(ser,'M X','OK M');self.cleanup_temp(port,ser)
         self.command(ser, cmd, 'OK ', timeout=90 if cmd.startswith('SELECT ') else 8)
-        if cmd == 'STOP': self.refresh_gd3(ser)
+        if cmd == 'M X': self.refresh_gd3(ser)
         self.log(cmd + ' OK')
         if cmd.startswith('SELECT '): self.events.put(('active', cmd[7:]))
-        elif cmd == 'STOP': self.events.put(('active', None))
-        if cmd == 'STOP' or (cmd.startswith('SELECT ') and self.temporary and cmd[7:] != self.temporary[1]):
+        elif cmd == 'M X': self.events.put(('active', None))
+        if cmd == 'M X' or (cmd.startswith('SELECT ') and self.temporary and cmd[7:] != self.temporary[1]):
             self.cleanup_temp(port, ser)
-        if cmd.startswith('DELETE ') or (cmd == 'STOP' and had_temp) or (had_temp and not self.temporary):
+        if cmd.startswith('DELETE ') or (cmd == 'M X' and had_temp) or (had_temp and not self.temporary):
             self.list_remote(port)
 
     def cleanup_temp(self, port, ser):
@@ -1792,7 +1873,7 @@ class App:
             if not self.upload_confirmation.wait(timeout=120) or not self.upload_approved:
                 self.log('転送キャンセル')
                 return
-            self.command(ser, 'STOP', 'OK STOP')
+            self.command(ser, 'M X', 'OK M')
             self.events.put(('active', None))
         self.cleanup_temp(port, ser)
 
@@ -1851,22 +1932,61 @@ class App:
             self.log(f'[GD3診断] 読み直し失敗: {exc}')
 
     def transfer_data(self, ser, name, data, crc, ack):
-        # STATUSで明示された場合だけ新方式を使う。RP2350は従来方式。
+        # READY前の確定拒否と、転送状態不明の中断を区別する。
         verb = 'PUTACK' if ack else 'PUT'
-        self.command(ser, f'{verb} {name} {len(data)} {crc:08x}',
-                     'READY ACK 1024' if ack else 'READY', timeout=15)
-        chunk = 1024 if ack else 512
-        for off in range(0, len(data), chunk):
-            block = data[off:off+chunk]
-            if ser.serial.write(block) != len(block):
-                raise RuntimeError('シリアル送信サイズ不一致')
-            end = off + len(block)
-            if ack and end < len(data):
-                self.wait_upload_reply(ser, f'ACK {end}', 35)
-            if off % (64 * 1024) < chunk or end == len(data):
-                self.events.put(('status', f'転送中 {end:,}/{len(data):,} bytes'))
-        ser.serial.flush()
-        self.wait_upload_reply(ser, 'OK SAVED', 90)
+        header = f'{verb} {name} {len(data)} {crc:08x}'
+        ready = 'READY ACK 1024' if ack else 'READY'
+        phase = 'READY待ち'
+        sent = 0
+        confirmed = 0
+        start = time.monotonic()
+        self.log('TX  ' + header)
+        try:
+            lines = self.command(ser, header, ready, timeout=15)
+            if not lines or lines[-1] != ready:
+                raise RuntimeError(f'転送開始応答不一致: {lines[-1] if lines else "応答なし"}')
+            self.log(f'転送開始応答: {ready}')
+            chunk = 1024 if ack else 512
+            for off in range(0, len(data), chunk):
+                block = data[off:off+chunk]
+                phase = 'バイナリ送信'
+                if ser.write(block) != len(block):
+                    raise RuntimeError('シリアル送信サイズ不一致')
+                end = off + len(block)
+                sent = end
+                if ack and end < len(data):
+                    phase = f'ACK {end} 待ち'
+                    self.wait_upload_reply(ser, f'ACK {end}', 35)
+                    confirmed = end
+                if off % (64 * 1024) < chunk or end == len(data):
+                    self.events.put(('status', f'転送中 {end:,}/{len(data):,} bytes'))
+            phase = '送信フラッシュ'
+            ser.serial.flush()
+            phase = 'OK SAVED待ち'
+            self.wait_upload_reply(ser, 'OK SAVED', 90)
+            ser.request_id = None
+            ser.transfer_rate = len(data)/max(.001,time.monotonic()-start)
+
+        except Exception as exc:
+            # ESP32 Rev.8.0b/cのPUTハンドラでREADY前に返る確定拒否のみ。
+            # 未知のERRや無応答は本体が受信中かもしれないので再起動を要求する。
+            rejection = re.fullmatch(r'ERR '+verb+r' (FS|ARG|BUSY|SPACE|OPEN)', str(exc))
+            if phase == 'READY待ち' and isinstance(exc, DeviceCommandError) and rejection:
+                hints = {'FS':'本体のファイルシステムを確認してください',
+                         'ARG':'ファイル名・サイズ・CRCを確認してください',
+                         'BUSY':'本体の再生を停止してください',
+                         'SPACE':'内蔵ストレージの空き容量を確認してください',
+                         'OPEN':'本体の一時ファイル作成に失敗しました'}
+                detail = f'転送開始拒否: {exc}（{len(data):,} bytes、バイナリ未送信）\n{hints[rejection[1]]}'
+                self.log(detail)
+                raise RuntimeError(detail) from exc
+            detail = (f'転送中断 [{phase}]: {exc}\n'
+                      f'送信済み {sent:,}/{len(data):,} bytes / ACK確認済み {confirmed:,} bytes\n'
+                      '本体を再起動してから再接続してください')
+            self.log(detail)
+            ser.request_id = None
+            ser.read_error = detail
+            raise RuntimeError(detail) from exc
 
     @staticmethod
     def wait_upload_reply(ser, expected, timeout):
@@ -1887,7 +2007,7 @@ class App:
         self.monitor_event.clear()
         if self.session:
             if self.session.playinfo_supported and not self.busy:
-                try: self.session.serial.write(b'PLAYINFO OFF\n')
+                try: self.session.start_request('PLAYINFO OFF')
                 except Exception: pass
             self.session.close()
             self.session = None

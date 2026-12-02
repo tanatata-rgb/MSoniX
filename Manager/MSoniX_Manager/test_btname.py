@@ -4,7 +4,7 @@ from vgm_manager import App
 
 class BTName(unittest.TestCase):
     def test_caps(self):
-        self.assertTrue(App.has_btname({'model':'ESP32','fw':'BT-Lite07A'}))
+        self.assertTrue(App.has_btname({'model':'ESP32','fw':'Rev8.0a','btname':'1'}))
         self.assertFalse(App.has_btname({'model':'RP2350','fw':'Rev7.1'}))
         self.assertFalse(App.has_btname({'model':'ESP32','fw':'BT-Lite06A4a'}))
     def test_validation(self):
@@ -13,7 +13,7 @@ class BTName(unittest.TestCase):
             with self.assertRaises(ValueError): App.validate_btname(name)
     def test_reboot(self):
         app=App.__new__(App); old=Mock(); new=Mock()
-        old.capabilities=new.capabilities={'model':'ESP32','fw':'BT-Lite07A'}
+        old.capabilities=new.capabilities={'model':'ESP32','fw':'Rev8.0a','btname':'1'}
         app.get_session=Mock(side_effect=[old,new]); app.command=Mock(); app.events=Mock()
         app.cleanup_temp=Mock(); app.read_btname=Mock(return_value='Willful T3'); app.list_remote=Mock()
         with patch('vgm_manager.time.sleep'): app.set_btname('COM5','Willful T3')
@@ -29,7 +29,7 @@ class BTName(unittest.TestCase):
 
     def test_raw_routes(self):
         app=App.__new__(App); ser=Mock()
-        ser.capabilities={'model':'ESP32','fw':'BT-Lite07A'}
+        ser.capabilities={'model':'ESP32','fw':'Rev8.0a','btname':'1'}
         app.get_session=Mock(return_value=ser); app.monitor_event=Mock()
         app.events=Mock(); app.log=Mock(); app.read_btname=Mock(); app.set_btname=Mock()
         app.raw('COM5','BTNAME?'); app.read_btname.assert_called_once_with(ser)
@@ -38,7 +38,7 @@ class BTName(unittest.TestCase):
 
     def test_boot_recovery(self):
         app=App.__new__(App); ser=Mock(); app.session=ser; ser.ready_count=2
-        app.events=Mock(); app.command=Mock(side_effect=[['STATUS model=ESP32 fw=BT-Lite07A playinfo=1','OK STATUS'], ['OK PLAYINFO ON']])
+        app.events=Mock(); app.command=Mock(side_effect=[['STATUS protocol=8 model=ESP32 fw=Rev8.0a mode=PLAYER p=1 m=1 d=1 btname=1','OK STATUS'], ['OK PLAYINFO ON']])
         app.read_btname=Mock(); app.list_remote=Mock()
         app.recover_btname_boot('COM5',ser)
         app.command.assert_any_call(ser,'PLAYINFO ON 200','OK PLAYINFO ON')

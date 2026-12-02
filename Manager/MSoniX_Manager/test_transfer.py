@@ -1,10 +1,10 @@
-import unittest, queue
+import unittest, queue, time
 from vgm_manager import App
 class Fake:
     def __init__(self, size, ack, wrong=False):
         self.serial=self; self.size=size; self.ack=ack; self.wrong=wrong; self.total=0; self.lines=[]; self.blocks=[]
     def write(self,b):
-        if b.startswith((b'PUT ',b'PUTACK ')):
+        if b.startswith((b'@0001 PUT ',b'@0001 PUTACK ')):
             self.lines.append('READY ACK 1024' if self.ack else 'READY')
         else:
             assert not self.lines, 'next block before ACK'
@@ -12,6 +12,8 @@ class Fake:
             if self.total==self.size: self.lines.append('OK SAVED')
             elif self.ack: self.lines.append(f'ACK {self.total+int(self.wrong)}')
         return len(b)
+    def start_request(self,cmd):
+        self.request_id='0001';self.write(('@0001 '+cmd+'\n').encode());return time.monotonic()
     def discard_responses(self): self.lines.clear()
     def next_response(self,timeout): return self.lines.pop(0)
     def flush(self): pass

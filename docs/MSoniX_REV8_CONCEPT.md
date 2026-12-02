@@ -1,5 +1,7 @@
 # MSoniX Rev.8.0 開発コンセプト・開発管理方針
 
+> 本書は開発開始時点の設計記録です。進捗・現行バージョンは MSoniX_VERSIONS.md、現行仕様は MSoniX_PROTOCOL.md、残課題は MSoniX_BACKLOG.md を参照してください。
+
 文書ID：MSoniX_REV8_CONCEPT  
 文書版：Rev.1.0  
 作成日：2026-12-02  

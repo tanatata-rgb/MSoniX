@@ -287,8 +287,9 @@ static void panelDraw(){
    const uint16_t glyph[5]={0x0c6,0x129,0x111,0x129,0x0c6};
    for(int y=0;y<5;y++)for(int x=0;x<9;x++)if(glyph[y]&(1u<<x))panel.drawPixel(119+x,14+y);
   }
-  constexpr int BASE=48,HEIGHT=25,WIDTH=6;
-  // パート操作中は有効CHのメーターだけ反転し、選択枠を4Hzで点滅させる。
+  constexpr int BASE=48,TOP=24,HEIGHT=BASE-TOP+1,WIDTH=6;
+  // RP2350 Rev.7.4と共通のパートUI。反転せず、大きな選択枠を4Hzで点滅。
+  const bool rhythm=playing.load() && rhythmNow.load();
   const bool cursorOn=panelPart && ((millis()/125u)%2u==0);
   panel.setFont(u8g2_font_4x6_tf);
   for(int c=0;c<17;c++){
@@ -296,11 +297,12 @@ static void panelDraw(){
    int h=(uint16_t(panelShown[c])*HEIGHT+15)/31,ph=(uint16_t(panelHeld[c])*HEIGHT+15)/31;
    if(h && !(mute&(1u<<c)))panel.drawBox(x,BASE-h+1,WIDTH,h);
    if(ph && !(mute&(1u<<c)))panel.drawHLine(x,BASE-ph+1,WIDTH);
-   char digit[2]={char('1'+(c<9?c:(c<12?c-9:c-12))),0};if(mute&(1u<<c))panel.drawBox(x+1,51,4,4);else panel.drawStr(x+1,55,digit);
-   // ミュート中は黒背景を維持。CH間の隙間も反転しない。
-   if(panelPart && !(mute&(1u<<c))){panel.setDrawColor(2);panel.drawBox(x,BASE-HEIGHT+1,WIDTH,HEIGHT);panel.setDrawColor(1);}
-   // 数字またはミュート記号を囲む細枠。消灯時は元の文字だけ表示。
-   if(cursorOn && c==panelPartCh)panel.drawFrame(x,49,6,8);
+   char digit[2]={char('1'+(c<9?c:(c<12?c-9:c-12))),0};
+   if(rhythm && c>=6 && c<9)digit[0]='R';
+   // SOLOを含む実効ミュートは番号位置の白い四角とメーター消灯で表現。
+   if(mute&(1u<<c))panel.drawBox(x+1,51,4,4);else panel.drawStr(x+1,55,digit);
+   // バー上端から番号の下まで囲む。ミュート中のCHも選択できる。
+   if(cursorOn && c==panelPartCh)panel.drawFrame(x-1,TOP-1,WIDTH+2,34);
   }
   if(panelFrameDone){panel.setFont(u8g2_font_6x10_tf);panel.drawStr(28,34,"Push CONFIRM");panel.drawStr(37,45,"to Replay");}
   panel.setFont(u8g2_font_5x7_tf);
@@ -318,9 +320,9 @@ static void panelBegin(){
  pinMode(UI_ENC_A,INPUT_PULLUP);pinMode(UI_ENC_B,INPUT_PULLUP);
  for(int i=0;i<3;i++){pinMode(panelButtons[i],INPUT_PULLUP);panelRaw[i]=panelStable[i]=digitalRead(panelButtons[i]);panelButtonTime[i]=millis();}
  // OLEDがない場合はWireの動的領域を返し、従来のManager専用動作へ。
- if(!Wire.begin(UI_SDA,UI_SCL,400000)){Serial.println("OLED I2C INIT FAIL");return;}
+ if(!Wire.begin(UI_SDA,UI_SCL,400000)){reply.println("OLED I2C INIT FAIL");return;}
  Wire.setTimeOut(10);Wire.beginTransmission(UI_ADDR);
- if(Wire.endTransmission()!=0){Wire.end();Serial.println("OLED NOT FOUND");return;}
+ if(Wire.endTransmission()!=0){Wire.end();reply.println("OLED NOT FOUND");return;}
  panel.setI2CAddress(UI_ADDR<<1);panel.setBusClock(400000);panel.begin();
  // OLEDが利用できる場合だけ割込み登録。GPIO割込みサービスの初期化はloop側。
  panelPrevAB=panelReadAB();
@@ -329,10 +331,10 @@ static void panelBegin(){
  panelEncoderClear();
  panelEnabled.store(true);panelMode=PANEL_WAIT;panelDirty();
  panelRefreshList(); // BT開始前に準備。再生中には走査しない。
- Serial.println("OLED SH1106 READY SDA=21 SCL=22");
+ reply.println("OLED SH1106 READY SDA=21 SCL=22");
 }
 static void panelControls(){
- if(!panelEnabled.load() || receiving || Serial.available() || line.length())return;
+ if(!panelEnabled.load() || receiving || Serial.available() || inputLine.len)return;
  // 音量は積算値を一括反映。選曲は従来通り1巡4ステップまで。
  // 未処理分は次回へ繰越す。ISR内では音量操作やI2C/FSアクセスをしない。
  if(panelMode==PANEL_PLAY){
@@ -344,7 +346,7 @@ static void panelControls(){
  }else panelEncoderClear();
  if(panelFadeAction!=PANEL_FADE_NONE){
   // BT切断や自然終了でも永久待ちしない。USB処理・OLED描画は継続。
-  if(fadeRemaining.load()==0 || !playing.load() || !a2dp.is_connected() || millis()-panelFadeStart>=1600u)panelFinishFade();
+  if(fadeRemaining.load()==0 || !playing.load() || !audioOutput.connected() || millis()-panelFadeStart>=1600u)panelFinishFade();
   return;
  }
  const uint32_t now=millis();
@@ -382,11 +384,11 @@ static void panelControls(){
   if(i==0){
    if(panelMode==PANEL_SELECT){panelEncoderClear();panelMode=(playing.load()||finished.load())?PANEL_PLAY:PANEL_WAIT;panelDirty();}
    else panelOpenList();
-  }else if(i==1){if(playing.load() && a2dp.is_connected())panelStartFade(PANEL_FADE_STOP);else stopTrack();}
+  }else if(i==1){if(playing.load() && audioOutput.connected())panelStartFade(PANEL_FADE_STOP);else stopTrack();}
   else if(panelMode==PANEL_SELECT && panelCount){
    const char *name=panelNames[panelSelected];
    // 同じ曲の再演奏は従来通り。別曲への切替だけフェードする。
-   if(playing.load() && a2dp.is_connected() && strcmp(activePath.c_str()+1,name))panelStartFade(PANEL_FADE_SELECT,name);
+   if(playing.load() && audioOutput.connected() && strcmp(activePath.c_str()+1,name))panelStartFade(PANEL_FADE_SELECT,name);
    else {String p=String("/")+name;if(LittleFS.exists(p))selectTrack(p);else panelOpenList();}
   }else if(panelMode==PANEL_PLAY || panelMode==PANEL_WAIT){
    if(activePath.length() && LittleFS.exists(activePath))selectTrack(activePath);else panelOpenList();
@@ -396,7 +398,7 @@ static void panelControls(){
  }
 }
 static void panelPoll(){
- if(!panelEnabled.load() || receiving || Serial.available() || line.length())return;
+ if(!panelEnabled.load() || receiving || Serial.available() || inputLine.len)return;
  // 転送完了/中断後はWAITへ。演奏終了時はPLAY画面を維持し再演奏を案内。
  if(panelMode==PANEL_UPLOAD){panelEncoderClear();panelMode=PANEL_WAIT;panelDirty();}
  bool running=playing.load();
@@ -417,8 +419,10 @@ static void panelPoll(){
  const uint8_t fall=fallUnits/100u,holdFall=holdUnits/100u;
  panelFallRem=fallUnits%100u;panelHoldRem=holdUnits%100u;
  uint8_t peaks[17];portENTER_CRITICAL(&mux);memcpy(peaks,panelPeaks,sizeof(peaks));memset(panelPeaks,0,sizeof(panelPeaks));portEXIT_CRITICAL(&mux);
+ // ミュート中のピーク保持も解除し、解除時に古いバーが残らないようにする。
+ const uint32_t mute=partMute.load();
  for(int c=0;c<17;c++){
-  if(!running || !meters.load()){panelShown[c]=panelHeld[c]=0;continue;}
+  if(!running || !meters.load() || (mute&(1u<<c))){panelShown[c]=panelHeld[c]=0;continue;}
   if(peaks[c]>=panelShown[c])panelShown[c]=peaks[c];else panelShown[c]=panelShown[c]>fall?panelShown[c]-fall:0;
   if(panelShown[c]>=panelHeld[c]){panelHeld[c]=panelShown[c];panelHoldUntil[c]=now+1000;}
   else if((int32_t)(now-panelHoldUntil[c])>=0)panelHeld[c]=panelHeld[c]>holdFall?panelHeld[c]-holdFall:0;
@@ -441,7 +445,7 @@ static void panelPoll(){
 
 // 手動診断のみ。send_usにはI2C関数内で他タスクに中断された時間も含む。
 static void panelInfo(){
- Serial.printf("OLEDINFO enabled=%u frames=%lu draw_us=%lu frame_ms=%lu send_us=%lu send_max_us=%lu period_ms=%lu age_ms=%lu list_cache=%u list_count=%u list_bytes=%u/%u\nOK OLEDINFO\n",
+ reply.printf("OLEDINFO enabled=%u frames=%lu draw_us=%lu frame_ms=%lu send_us=%lu send_max_us=%lu period_ms=%lu age_ms=%lu list_cache=%u list_count=%u list_bytes=%u/%u\nOK OLEDINFO\n",
   unsigned(panelEnabled.load()),(unsigned long)panelFrames,(unsigned long)panelDrawUs,
   (unsigned long)panelFrameMs,(unsigned long)panelSendUs,(unsigned long)panelSendMaxUs,
   (unsigned long)panelPeriodMs,(unsigned long)(panelFrames?millis()-panelCompletedAt:0),
@@ -449,23 +453,27 @@ static void panelInfo(){
 }
 
 // 通信操作も本体UIと同じ状態を使用する。loop上でのみ実行。
-static bool partCommand(const String &cmd){
- if(cmd!="MUTE?" && cmd!="MUTE CLEAR" && !cmd.startsWith("MUTE TOGGLE ") && !cmd.startsWith("SOLO "))return false;
- unsigned v=0;char extra;
- if(cmd!="MUTE?"){
-  if(!playing.load()){Serial.println("ERR MUTE STOPPED");return true;}
-  if(cmd=="MUTE CLEAR"){panelSolo=0;panelSavedMute=0;partMute.store(0);}
-  else if(cmd.startsWith("MUTE TOGGLE ") && sscanf(cmd.c_str()+12,"%x %c",&v,&extra)==1 && v && v<=0x1ffffu){
-   if(panelSolo){partMute.store(panelSavedMute);panelSolo=0;}
-   uint32_t m=partMute.load();partMute.store((m&v)==v?m&~v:m|v);
-  }else if(cmd.startsWith("SOLO ") && sscanf(cmd.c_str()+5,"%u %c",&v,&extra)==1 && v>=1 && v<=17){
-   if(panelSolo==v){partMute.store(panelSavedMute);panelSolo=0;}
-   else{if(!panelSolo)panelSavedMute=partMute.load();panelSolo=v;partMute.store(0x1ffffu^(1u<<(v-1)));}
-  }else{Serial.println("ERR MUTE ARG");return true;}
-  panelDirty();
- }
- const bool running=playing.load();const unsigned effective=running?partMute.load():0;
- const unsigned solo=running?panelSolo:0;
- Serial.printf("MUTESTATE %05x %05x %u\nOK MUTE\n",solo?(unsigned)panelSavedMute:effective,effective,solo);
- return true;
+static void getPartState(unsigned &base,unsigned &effective,unsigned &solo){
+ effective=playing.load()?partMute.load():0;solo=playing.load()?panelSolo:0;base=solo?panelSavedMute:effective;
+}
+static bool mngCommand(const char *cmd){
+ if(strncmp(cmd,"M ",2))return false;
+ const char* c=cmd+2;unsigned v=0;
+ if(!strcmp(c,"P")){if(!activePath.length()){reply.println("ERR M NO_TRACK");return true;}reply.println(selectTrack(activePath)?"OK M":"ERR M FORMAT");return true;}
+ if(!strcmp(c,"X")){stopTrack();reply.println("OK M");return true;}
+ if(c[0]=='V' && rev8Digits(c+1,2,false,v)){masterVolume.store(v);panelDirty();reply.println("OK M");return true;}
+ if(c[0]=='R' && rev8Digits(c+1,1,false,v)&&v<=2){repeatMode=v==0?2:v==1?0:1;reply.println("OK M");return true;}
+ if(c[0]=='E' && rev8Digits(c+1,1,false,v)&&v<=1){meters.store(v!=0);reply.println("OK M");return true;}
+ if(c[0]=='V'||c[0]=='R'||c[0]=='E'){reply.println("ERR M ARG");return true;}
+ if(!strchr("CMTS",c[0]) || !*c){reply.println("ERR M UNSUPPORTED");return true;}
+ if(!playing.load()){reply.println("ERR M STOPPED");return true;}
+ if(!strcmp(c,"C")){panelSolo=0;panelSavedMute=0;partMute.store(0);}
+ else if((c[0]=='T'||c[0]=='M')&&rev8Digits(c+1,5,true,v)&&v<=0x1ffffu&&(c[0]=='M'||v)){
+  if(panelSolo){partMute.store(panelSavedMute);panelSolo=0;}
+  uint32_t m=partMute.load();partMute.store(c[0]=='M'?v:((m&v)==v?m&~v:m|v));
+ }else if(c[0]=='S'&&rev8Digits(c+1,2,false,v)&&v<=17){
+  if(!v){if(panelSolo)partMute.store(panelSavedMute);panelSolo=0;}
+  else if(panelSolo!=v){if(!panelSolo)panelSavedMute=partMute.load();panelSolo=v;partMute.store(0x1ffffu^(1u<<(v-1)));}
+ }else{reply.println("ERR M ARG");return true;}
+ panelDirty();reply.println("OK M");return true;
 }

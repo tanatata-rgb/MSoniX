@@ -1,88 +1,87 @@
-# MSoniX 共通通信仕様（現行実装）
-初版 2026-11-28 / 更新 2026-12-01 / Rev.1.2
-対象：RP2350 Rev.7.4、ESP32 BT-Lite07Q4、Manager Rev.6.9a。
+# MSoniX 共通通信仕様（Rev.8 現行実装）
+初版 2026-11-28 / 更新 2026-12-02 / 文書 Rev.1.3
+対象：ESP32 Rev.8.0d、RP2350 Rev.8.0a、Manager Rev.8.0b。
+本書は現行実装の要約。詳細設計案 MSoniX_REV8_PROTOCOL.md / MSoniX_REV8_CONCEPT.md と相違する場合は本書と該当ソースを参照し、設計案の未実装部分を実装済みと扱わない。旧7系/6系仕様は文書Rev.1.2に保存。
 
-## 基本
-Serial.begin(115200)、改行区切りテキストコマンド。転送時はバイナリ。OK/ERR応答を確認する。ManagerはSTATUSを読み、機能フラグで分岐する。未通知の機能を使用しない。
+## 基本・接続
+Serial.begin(115200)、LF終端UTF-8テキスト（入力CRLF可）。バイナリはファイル転送時のみ。要求 `@hhhh COMMAND`（hhhh=4桁hex、空白1つ）、各応答行にも同じIDを付与。端末からのタグなし要求も可。非同期P/D/TRACK/GD3PLAYはタグなし。Managerは要求IDを照合し、OK/ERRで完了を判断する。過長・不正行を廃棄し、途中行をコマンドとして扱わない。送信中の行は完結させる。旧通信との互換性はない。
 
-## STATUS
+例（架空の状態、RPのクロックは実機設定を照会）：
 ```
-STATUS playing=0 putack=0 model=RP2350 fw=Rev7.4 gd3=1 partmute=1 playinfo=1 btmanage=0 getack=0
-STATUS playing=0 putack=1024 model=ESP32 fw=BT-Lite07Q4 gd3=1 partmute=1 playinfo=1 btname=1 btsetup=1 mode=PLAYER
-OK STATUS
+@0001 STATUS
+@0001 STATUS protocol=8 playing=0 putack=1024 model=ESP32 fw=Rev8.0d p=1 m=1 d=1 gd3=1 partmute=1 btname=1 btsetup=1 mode=PLAYER
+@0001 STATUS audio=A2DP dac=NONE volume=PCM rate=44100 bits=16 heap_scope=8BIT cpu_mhz=240
+@0001 OK STATUS
 ```
-playingは動的に変化する。ESP32 PLAYERはgetack/bthistoryを通知しない。07Bはgd3を通知しない。BTSETUPではbthistory=1を通知し、gd3は通知しない。旧btmanageは通知しない。Managerは初期DTR/RTSをFalseにし、STATUSが3回失敗した場合のみDTR=Trueで再試行する。
+RPはputack=0、model=RP2350、fw=Rev8.0a、btname=0、btsetup=0、getack=0、audio=I2S、dac=PCM5102A、heap_scope=RP_HEAP。CPUは実行時通知。ESP BTSETUPはp/m/d=0、bthistory=1、putack=0。Managerは複数STATUS行を集約、protocol=8と必須model/fw/mode/p/m/dを検証する。接続時に本体状態を取得し、過去のPC側音量を自動送信しない。
 
 ## コマンド対応表
-| コマンド | RP2350 | ESP32 | 応答・注意 |
+| コマンド | RP2350 | ESP32 | 備考 |
 |---|---|---|---|
-| STATUS | ○ | ○ | STATUS行 + OK STATUS |
-| INFO | ○ | ○ | INFO source=… size=… active=… fs=…（OK INFOなし） |
-| LIST | ○ | ○ | FILE行、OK LIST（FS情報あり） |
-| SELECT <name> | ○ | ○ | OK SELECT PLAY、選曲と再生 |
-| PLAY | ○ | ○ | OK PLAY、選択曲の再生 |
-| STOP | ○ | ○ | OK STOP、RPはフェード後の応答あり |
-| DELETE <name> | ○ | ○ | OK DELETE |
-| REPEAT ONE/ALL/OFF | ○ | ○ | OK REPEAT |
-| PUT <name> <size> <crc> | ○ | ○ | READY → binary → OK SAVED |
-| PUTACK <name> <size> <crc> | × | ○ | READY ACK 1024、途中ACK、OK SAVED |
-| LOAD <size> <crc> | ○ | × | /track.vgmへの旧方式 |
-| GETACK | × | × | Managerに条件付き処理あり、両基準FW非対応 |
-| DEBUG ON/OFF | ○ | ○ | OK DEBUG ON/OFF |
-| DEBUG 1/5/10 | ○ | ○ | OK DEBUG PERIOD、秒指定 |
-| PLAYINFO ON [ms]/OFF | ○ | ○ | OK PLAYINFO ON/OFF |
-| STARTDIAG/LOOPINFO/VGZINFO/FSINFO/BTDIAG | × | ○ | ESP固有診断 |
-| FORMAT | × | ○ | ESPでは未マウント時のみ復旧用 |
-| MEMINFO | ○ | ○ | 機種別診断形式 |
-| MUTE? / MUTE TOGGLE / SOLO / MUTE CLEAR | ○ | ○ | MUTESTATE + OK MUTE |
-| GD3LIST | ○ | ○ | 停止中のみ、GD3行 + OK GD3LIST |
-| M/m | × | ○ | ESPメーター切替 |
+| STATUS / TRACK? | ○ | ○ | STATUS複数行 / TRACK＋OK |
+| PLAYINFO ON [ms] / OFF | ○ | ○ | P通知制御、既定200ms、100～5000ms |
+| SELECT <name> | ○ | ○ | 選曲と再生 |
+| M V/R/P/X/M/T/S/C/E | ○ | ○ | 操作電文、下記参照 |
+| LIST / DELETE / PUT | ○ | ○ | ファイル管理、停止時 |
+| PUTACK | × | ○ | 1024 bytesごとACK |
+| GD3LIST / GD3GET <name> | ○ | ○ | 停止時、GD3 JSON |
+| DEBUG ON/OFF/1/5/10/RESET/? / DIAGCAP | ○ | ○ | 診断制御 |
+| MEMINFO / FSINFO | ○ | ○ | 形式・条件は機種別 |
+| BTSETUP / BTNAME? / BTNAME | × | ○ | ESP設定モードへの移行等 |
+| STARTDIAG / LOOPINFO / VGZINFO / BTDIAG / OLEDINFO / FORMAT | × | ○ | 機種固有。FORMATは未マウント復旧時のみ |
+旧INFO/PLAY/STOP/REPEAT/MUTE?等をRev.8 Managerの操作仕様として使わない。GETACK未実装。
 
-## 転送
-再生停止後に実行。sizeは18〜4000000 bytes、crcはCRC32の16進表記。空き容量・名前を検証し /upload.tmp に受信、CRC確認後保存する。PUTACKでは1024 bytesごとに受信累計の ACK <bytes> を返す（最終ブロックはOK SAVED）。通常PUTは途中ACKなし。ESP32受信タイムアウト30秒。名前の許容文字は各FWのsafeName実装を参照。
+## P：状態通知
+```
+P 0001 0000000F 1 07 00003124 00000002 80 2 00000 00000 00 00000000000000000000000000000000000000000000000000000000000000000000
+```
+基本128B（LF込み）、5Hzで640B/s。例は架空。固定位置の項目：
+| 項目 | 形式 | 意味 |
+|---|---|---|
+| pseq / gen | HEX4 / HEX8 | 通番・曲世代、gen=0は選択なし |
+| state | DEC1 | 0停止、1再生、2フェード、3切替、4エラー（機種ごとの通知状態に差あり） |
+| flags | HEX2 | bit0選択、bit1 FMリズム、bit2ピーク有効、bit3本体メーター |
+| ms / loops | HEX8 / HEX8 | 演奏フレーム換算ms、VGM曲内ループ回数。時間精度・全遷移は回帰対象 |
+| volume / repeat | DEC2 / DEC1 | 00～99、0 OFF/1 ONE/2 ALL |
+| mute / effective | HEX5 / HEX5 | 通常・実効ミュートマスク |
+| solo | DEC2 | 00なし、01～17 |
+| peaks | HEX68 | 17ch×4桁、FM9→PSG3→SCC5 |
+ピーク有効フラグがない場合は値を無効扱い。リズム時FM7–9はBD、HH/SD、TOM/CYMの組ピーク。RPはM Eで本体表示のみ停止しPCピーク計測維持。ESPは現状meters設定がPCピーク有効にも影響する（分離は未完）。P/Dは入力・転送を優先し、古い通知を無制限に蓄積しない。
 
-## PLAYINFO
-```
-PLAYINFO <playing> <elapsed_ms> <loops> <68桁の16進文字列>
-```
-17ch×4桁（各0〜65535）、FM9→PSG3→SCC5。playingは0/1。周期100〜5000ms、ONの省略値200ms。Managerは対応機でON 200を送る。DEBUGとは独立。曲名は含まれないため本体操作・自動選曲時の曲名同期はManagerのINFO定期照会で補う。RP2350は送信可能容量を確認し不足時にスキップする。
+## TRACK / GD3PLAY
+`TRACK <gen HEX8> <name> <size decimal>`、未選択は `TRACK 00000000 - 0`。TRACK?の応答はタグ付き。選曲・再開始・解除の通知とPの世代を関連付ける。GD3PLAYは `GD3PLAY <gen HEX8> <JSON>`。開始準備段階で送信される場合があるため、Managerは一致する世代にのみ適用。曲内ループと曲末再選曲を区別。再接続・失敗・自動選曲・通知取り逃しは実機回帰対象。
 
-## ESP32 Bluetooth操作（07Q4、07B由来）
-PLAYERでSTOP → BTSETUP → OK BTSETUP REBOOT → 再接続。MODE? は MODE PLAYER/BTSETUP + OK MODE。
-設定モードではBTSCAN、BTSCANSTOP、BTSTATUS、BTLIST（BTDEV MAC RSSI 名前）、BTSAVE MAC、BTHISTORY（BTHIST MAC 名前）、BTREMOVE MAC、BTFORGET、BTSELECT MAC、BTNAME?、BTNAME 名前を使用。検索・履歴は各最大16件。検索中の保存・選択は禁止。BTSELECTは名前をNVSに保存し、BTEXIT → OK BTEXIT REBOOTでPLAYERへ戻る。履歴削除は起動先を変更しない。PLAYERのBTNAME 名前は即再起動。再生接続は名前指定であり、MACは履歴識別用。設定モードはA2DP未起動。旧06系のBTCONNECT/BTDISCONNECT方式とは異なる。
+## M：操作
+| 電文 | 意味 |
+|---|---|
+| M V65 | PCM音量絶対値、00～99 |
+| M R2 | リピートOFF/ONE/ALL = 0/1/2 |
+| M P / M X | 選択曲の再生・再開 / 停止 |
+| M M00001 | 通常ミュート絶対値（SOLO解除） |
+| M T001FF | マスクトグル（非ゼロ） |
+| M S03 | SOLO絶対指定、00解除 |
+| M C | ミュート・SOLO全解除 |
+| M E0 / M E1 | メーター無効/有効 |
+操作はOK M等またはERR、Pで確定状態を同期。パート操作は再生中に限る。FM=001FF、PSG=00E00、SCC=1F000、全CH=1FFFF。SOLO解除で通常マスクを復元。M TやM Pは自動再送しない。RPの停止・選曲フェード完了時は元の要求IDを維持する。音量・保存の実装：ESP NVS msonix08/volume（初期99）、RP LittleFS /.msonix-volume（初期80）。変更時に曲開始の安全区間で保存、STOPでは保存しない。RPは別曲開始時のみ、ESPの現行requestTrackは停止状態からのop=1で保存するため同曲再開始等も含み得る。厳密な保存条件の統一は検証課題。機器別音量は未実装。
 
-## GD3（両機種対応）
-STATUSのgd3=1で機能判定する。LISTは従来通り。
-```
-GD3LIST
-GD3 {"file":"TEST.vgz","status":"ok","title":"Test","title_jp":"テスト","game":"","game_jp":"","system":"","system_jp":"","author":"","author_jp":"","date":"","creator":"","notes":""}
-GD3 {"file":"SH.vgz","status":"none"}
-OK GD3LIST
-```
-例は架空。各曲1行、UTF-8 JSON、LF終端。statusはok/none/error。none/errorはfile,statusのみ。GD3 v1.00全11項目、UTF-16LEサロゲートペア対応、タグ本体上限8192 bytes。再生中はERR GD3LIST PLAYING、FS未マウントはERR FS、一覧オープン失敗はERR GD3LIST OPEN。
-SELECT/PLAY/REPEAT ALLの曲切替準備時に同じJSONをGD3PLAY接頭辞で自動通知する。SELECT/PLAY成功応答より先に通知するため、Managerは成功応答で再生を確定する。曲内ループ・REPEAT ONE自動再開では再送しない（実機未確認）。
-キャッシュは /.曲ファイル名.vgz.gd3（VGMも同様）、JSON本体のみ。LIST・選曲対象外。転送成功後OK SAVEDを先に返し、その後生成するため次のコマンド処理が遅れる場合がある。上書き・削除前に無効化し、失敗時はERR CACHE INVALIDATE / ERR DELETE CACHE。未生成曲は必要時に解析し、タグなしも保存、失敗は次回再試行。空き容量の生成制限は機種別（RP2350は64KiB、ESP32は旧07D記録で約78KB。現行ESP32の閾値は再確認対象）。旧版で上書きした場合は整合性を保証しないため現行版で再転送する。
-Manager側はGD3付きVGM全体をgzip圧縮して従来のPUT/PUTACKで転送する方針。GD3専用転送は不要。接続時のGD3LISTは停止中に行う。両機種のManager音量制御は採用見送り。
+## D：診断
+DEBUG ON/OFF、DEBUG 1/5/10（秒、既定5）、DEBUG RESET、DEBUG?、DIAGCAP。通常OFF。ep=診断世代、n=区間番号、g=曲世代（10進）。同じep/n/gを組にする。未完了区間は曲切替・停止等で破棄される場合がある。未取得はNAまたは未通知。CAP key 1=取得可、0=未実装、NA=対象外。Managerは未取得を0にしない。
+| グループ | 共通/ESP32 | RP2350 |
+|---|---|---|
+| A | dt_ms frames blocks sum_us max_us miss、ESP peak_pre_fade/clip_pre_fade | 同共通項目、peak/clip |
+| B | under under_total missing_frames buf_cfg buf_now buf_min | under under_total partial buf_cfg、missing_frames/buf_now=NA |
+| M | heap_free heap_largest heap_min | heap_free heap_total heap_min、heap_largest=NA |
+| T | 未実装 | wall_ms |
+| X | bt_conn alloc_fail_boot send_timeout_boot | 対象外 |
+Aは256フレーム生成を計測し出力待ちを除く。RPはピーク公開まで。ESP/RPで計測境界は完全一致しない。ESP peak/clipはフェード前の値、RPは音量・フェード後の16bit飽和前。missは生成期限超過（音切れ回数ではない）。underはESP A2DP不足検出/RP I2S.getUnderflowイベントであり等価性未確認。buf_cfgは設定容量（ESP16384/RP65536 bytes）、ESP buf_minはコールバック観測値、RP実効残量未取得。heap_scopeが異なるため単純比較に注意。_bootは起動以降累積。T wall_msは演奏時間とは別。
+平均64換算=Σsum_us/Σblocks×64/frames、平均負荷=Σsum_us/Σblocks÷(frames/rate×10^6)×100。blocks=0は演算集計から除外。最大負荷はmax_usを同期限で除算。64換算最大は実64フレームの最大ではない。診断GUI・RAW/CSV/JSON手動出力は実装済み、自動ベンチマーク制御は未実装。
 
-## パートミュート・SOLO
-STATUS partmute=1で有効化。17bitマスク、bit0–8 FM、9–11 PSG、12–16 SCC。
-```
-MUTE?
-MUTE TOGGLE 00001
-SOLO 1
-MUTE CLEAR
-MUTESTATE 00000 00000 0
-OK MUTE
-```
-MUTESTATEは通常マスク、実効マスク（各5桁hex）、SOLO番号（0なし、1–17）。グループは001FF / 00E00 / 1F000、全CHは1FFFF。SOLO解除で以前のマスクを復元。変更操作は再生中のみ。Managerは約1.5秒周期でMUTE?を照会し、左クリック個別、右クリックSOLO、音源名でグループ、全解除を提供。
-PLAYINFOの長さは不変。リズム時のFM7–9はBD、HH/SD、TOM/CYMのピーク（組の最大値）。RP2350は4サンプルに1回計測。リズム状態そのものを示す追加フィールドはないため、ManagerのR表示判定は別途確認する。
+## ファイル転送・GD3
+停止後に `PUT <name> <size decimal> <crc32 HEX8>`、ESPは `PUTACK` を選択可。18～4000000 bytes、VGM/VGZ、各safeName制約。READY（PUTACKはREADY ACK 1024）を確認してからバイナリを送る。ACKは累計bytes、最終はOK SAVED。30秒タイムアウト、CRC検証、/upload.tmp。転送途中の不確定エラーはバイナリ隔離・再起動で復帰。Manager8.0bではREADY前の明確な拒否（SPACE等）と転送途中の異常を区別する。RPはACKなしUSB CDC PUTを維持し、LittleFS.rename置換の実機確認を残す。
+GD3は全11項目、v1.00 UTF-16LEからUTF-8 JSONへ変換、タグ本体上限8192B。`GD3 {"file":"TEST.vgz","status":"ok",...}`（例）、status=ok/none/error。GD3LIST/GD3GETは停止中。RP再生中GD3LISTはERR GD3LIST PLAYING、ESPはBUSY。キャッシュは `/.曲ファイル名.vgz.gd3` 等のJSON。転送OK SAVED後に生成、削除・上書き時に無効化。RP生成制限64KiB、ESPは `sizeof(GzipState)+8192+32768` の空きFlashを要求。空き不足でキャッシュ生成不可の場合はタグが表示されない可能性あり。LOV_MAINの実機GD3表示未解決。ManagerはMGS情報をGD3に付加してVGM全体をgzip圧縮する。
 
-## RP2350 MEMINFO
-```
-MEMINFO heap_total=393832 heap_used=83320 heap_free=310512 pcm_buffers=32 pcm_words=512 pcm_bytes=65536 playing=1
-OK MEMINFO
-```
-7.3実機例。要求時のみ計測。PCM容量は設定上の理論値、最大連続空き領域・実効充填率は未取得。
+## ESP Bluetooth
+PLAYER停止→BTSETUP→再起動・再接続、BTSETUPでは音源/A2DPを起動しない。BTSCAN、BTSCANSTOP、BTSTATUS、BTLIST、BTSAVE MAC、BTHISTORY、BTREMOVE MAC、BTFORGET、BTSELECT MAC、BTNAME?、BTNAME、BTEXIT。検索・履歴各最大16。履歴はMACで識別し、実際のA2DP接続は機器名指定。BTSELECTは名前を保存、BTEXITでPLAYER再起動。実接続MACの確定方法は未確認。RPは非対応。機器別音量に向けた識別方法はBACKLOG参照。
 
-## 注意
-旧07Dの検証履歴はVERSIONSに保存。現行RP2350ではGD3表示、ミュート機能、MEMINFOの実機報告あり。GD3通知の全遷移、キャッシュ整合性、再接続、リズム表示は個別回帰試験を残す。転送サイズ上限4000000 bytesは現行両ソースのPUT条件。既存曲のINFO sizeがこれを超える場合もあり、上限変更は今回行わない。
+## 確認範囲
+両FWのソース、rev8_wire.h、Manager rev8_protocol.py/diagnostics.py、各READMEを照合した現行要約。ESP8.0d・RP8.0aから診断受信実績あり。全コマンド・全遷移の実機回帰試験は未完了。詳細設計案は変更していない。

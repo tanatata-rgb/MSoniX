@@ -128,7 +128,7 @@ SCC_new (uint32_t c, uint32_t r)
 void
 SCC_reset (SCC * scc)
 {
-  int i, j;
+  int i;
 
   if (scc == NULL)
     return;
@@ -137,10 +137,10 @@ SCC_reset (SCC * scc)
   scc->active = 0;
   scc->base_adr = 0x9000;
 
+  // 曲切替時に5CH×32バイトすべてを初期化する。
+  memset(scc->wave, 0, sizeof(scc->wave));
   for (i = 0; i < 5; i++)
   {
-    for (j = 0; j < 5; j++)
-      scc->wave[i][j] = 0;
     scc->count[i] = 0;
     scc->freq[i] = 0;
     scc->phase[i] = 0;
