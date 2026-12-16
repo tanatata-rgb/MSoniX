@@ -47,9 +47,9 @@ RP2350版：PCM5102A DACを使用したユニバーサル基板実装例。
 ## はじめて使う方
 
 1. [製作ガイド](docs/BUILD_GUIDE.md)で機種を選び、部品と結線を確認します。
-2. Releasesに掲載する Windows x64 用の `MSoniX_Installer_Rev2_0_Package.zip` をフォルダーごと展開し、[Installerの操作説明書](docs/操作説明書/Installer_Rev2_0.html)に沿ってESP32はRev.8.2、RP2350はRev.8.1を導入します。
-3. [Managerの操作説明書](docs/操作説明書/Manager_Rev8_1.html)に沿って、USBで本体を接続し、手元のMGS／VGM／VGZを登録し、本体へ転送します。MGSの変換には別途 `-l` 対応のkss2vgmが必要です。[kss2vgm](https://github.com/digital-sound-antiques/kss2vgm)
-4. [本体の操作説明書](docs/操作説明書/Player.html)に沿って、OLEDの曲一覧から曲を選びます。
+2. Releasesに掲載する Windows x64 用の `MSoniX_Installer_Rev2_0_Package.zip` をフォルダーごと展開し、[Installerの操作説明書](https://tanatata-rgb.github.io/MSoniX/%E6%93%8D%E4%BD%9C%E8%AA%AC%E6%98%8E%E6%9B%B8/Installer_Rev2_0.html)に沿ってESP32はRev.8.2、RP2350はRev.8.1を導入します。
+3. [Managerの操作説明書](https://tanatata-rgb.github.io/MSoniX/%E6%93%8D%E4%BD%9C%E8%AA%AC%E6%98%8E%E6%9B%B8/Manager_Rev8_1.html)に沿って、USBで本体を接続し、手元のMGS／VGM／VGZを登録し、本体へ転送します。MGSの変換には別途 `-l` 対応のkss2vgmが必要です。[kss2vgm](https://github.com/digital-sound-antiques/kss2vgm)
+4. [本体の操作説明書](https://tanatata-rgb.github.io/MSoniX/%E6%93%8D%E4%BD%9C%E8%AA%AC%E6%98%8E%E6%9B%B8/Player.html)に沿って、OLEDの曲一覧から曲を選びます。
 
 ## MSX音楽の参考サイト
 
