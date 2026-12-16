@@ -23,9 +23,9 @@ MSoniXは、電子工作なしで試せる構成から、操作パネルを備�
 
 **必要な機材は、対応する初代ESP32開発ボード（ESP32-DevKitC-32Eなど、Flash 4 MB）とBluetooth A2DP対応スピーカー、Windows PC、データ通信対応USBケーブルです。** ESP32の開発ボードをUSBでつなぐだけで給電できます。操作パネル、DAC、ジャンパ線、はんだ付けは不要です。
 
-1. USBでESP32をPCにつなぎ、InstallerでESP32版ファームウェアを導入します。[Installerの操作説明書](操作説明書/Installer_Rev2_0.html)
+1. USBでESP32をPCにつなぎ、InstallerでESP32版ファームウェアを導入します。[Installerの操作説明書](https://tanatata-rgb.github.io/MSoniX/%E6%93%8D%E4%BD%9C%E8%AA%AC%E6%98%8E%E6%9B%B8/Installer_Rev2_0.html)
 2. スピーカーをペアリング待機にし、Managerの「設定」から「Bluetooth機器管理…」を開きます。「検索」で見つけたスピーカーを登録し、「選択・再起動」を押します。
-3. ManagerでBluetooth接続を確認し、手元の楽曲を転送・再生します。[Managerの操作説明書](操作説明書/Manager_Rev8_1.html)
+3. ManagerでBluetooth接続を確認し、手元の楽曲を転送・再生します。[Managerの操作説明書](https://tanatata-rgb.github.io/MSoniX/%E6%93%8D%E4%BD%9C%E8%AA%AC%E6%98%8E%E6%9B%B8/Manager_Rev8_1.html)
 
 ## 操作パネルを接続して独立型プレーヤーを作る
 
@@ -77,7 +77,7 @@ Pico 2を使用する場合も、信号線はRP2350-Zeroと同じGPIO番号へ�
 
 ## ファームウェアの導入と最初の1曲
 
-配線と電源を照合してから、[Installer](操作説明書/Installer_Rev2_0.html)で導入します。[Manager](操作説明書/Manager_Rev8_1.html)で利用可能なMGS／VGM／VGZ形式の楽曲を登録・転送し、[本体の曲一覧](操作説明書/Player.html)で再生します。
+配線と電源を照合してから、[Installer](https://tanatata-rgb.github.io/MSoniX/%E6%93%8D%E4%BD%9C%E8%AA%AC%E6%98%8E%E6%9B%B8/Installer_Rev2_0.html)で導入します。[Manager](https://tanatata-rgb.github.io/MSoniX/%E6%93%8D%E4%BD%9C%E8%AA%AC%E6%98%8E%E6%9B%B8/Manager_Rev8_1.html)で利用可能なMGS／VGM／VGZ形式の楽曲を登録・転送し、[本体の曲一覧](https://tanatata-rgb.github.io/MSoniX/%E6%93%8D%E4%BD%9C%E8%AA%AC%E6%98%8E%E6%9B%B8/Player.html)で再生します。
 
 ## ハードウェア参照資料
 
