@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>MSoniX 本体操作説明書</title><link rel="stylesheet" href="manual.css">
+<body><header><h1>MSoniX 本体操作説明書</h1><p>公開準備用原稿　ESP32 Rev.8.2・RP2350 Rev.8.1</p><p>本体のつまみとボタンで、曲の選択、再生、音量調整、リピート切替ができます。曲を本体へ追加する場合は <a href="Manager_Rev8_1.html">Managerの説明書</a> を参照してください。</p></header>
+<nav aria-label="目次"><ul><li><a href="#controls">本体の操作部</a></li><li><a href="#play">曲を選んで再生する</a></li><li><a href="#repeat">リピートと画面表示</a></li><li><a href="#parts">パートを聴き分ける</a></li><li><a href="#bluetooth">Bluetooth接続（ESP32）</a></li></ul></nav>
+<main>
+<section id="controls"><h2>本体の操作部</h2>
+<p>RP2350版の音声は、PCM5102AのLINE OUTから電源付きスピーカーのAUX／LINE INへ有線で接続します。ESP32版では、再生する前に <a href="#bluetooth">Bluetoothスピーカーを接続</a> します。</p>
+<table><thead><tr><th>操作部</th><th>主な役割</th></tr></thead><tbody>
+<tr><td>つまみを回す</td><td>曲一覧では選曲、再生画面では音量を調整します。</td></tr>
+<tr><td>つまみを押す</td><td>曲一覧と再生画面を切り替えます。再生中は押し方でリピートやパート操作にも使います。</td></tr>
+<tr><td>BACK</td><td>通常の再生操作ではフェード停止します。</td></tr>
+<tr><td>CONFIRM</td><td>曲一覧で選んだ曲を再生します。</td></tr>
+</tbody></table>
+<figure id="p01"><img src="画像/012.jpg" alt="OLED、つまみ、BACK、CONFIRMのある操作パネル"><figcaption>図1　本体の操作部</figcaption></figure></section>
+<section id="play"><h2>曲を選んで再生する</h2><ol>
+<li>つまみを1回押し、曲一覧「SELECT MUSIC」を開きます。</li>
+<li>つまみを回して曲を選び、CONFIRMを押します。</li>
+<li>再生画面でつまみを回すと音量を調整できます。BACKを短く押すとフェードして停止します。</li>
+</ol><p>再生中につまみを1回押すと一覧を開けます。別の曲を選んでCONFIRMを押すと、フェードして曲が切り替わります。再生画面に「Push CONFIRM to Replay」と表示されたら、CONFIRMで同じ曲を最初から再生できます。</p>
+<figure id="p02"><img src="画像/013.jpg" alt="SELECT MUSICとFLASH使用率"><figcaption>図2　つまみで曲を選び、CONFIRMで決定します</figcaption></figure></section>
+<section id="repeat"><h2>リピートと画面表示</h2>
+<p>再生中、つまみをすばやく2回押すと、リピートが <strong>OFF → ONE → ALL → OFF</strong> の順に切り替わります。</p>
+<table><thead><tr><th>表示</th><th>意味</th></tr></thead><tbody>
+<tr><td>OFF</td><td>リピートを解除します。曲にループ情報がある場合、そのループは有効です。</td></tr>
+<tr><td>ONE</td><td>同じ曲を繰り返します。</td></tr>
+<tr><td>ALL</td><td>本体の曲を順番に再生します。ループ曲はループを2回終えたところでフェードし、次の曲に進みます。</td></tr>
+<tr><td>∞</td><td>曲にループ情報があります。</td></tr>
+</tbody></table>
+<p>再生画面には曲名、再生時間、音量、音源ごとのメーターが表示されます。フェード中は時計が点滅します。Managerから一時再生した場合、曲名欄には「試聴中」と表示されます。</p>
+<figure id="p03"><img src="画像/014.jpg" alt="通常再生画面、再生時間、音量、ONE、メーター"><figcaption>図3　再生画面</figcaption></figure></section>
+<section id="parts"><h2>パートを聴き分ける</h2>
+<p>再生画面でつまみを長押しすると、パート操作に入ります。つまみを回して対象チャンネルを選びます。</p>
+<ul><li>つまみを短押しすると、選んだチャンネルのミュートを切り替えます。</li><li>BACKを短押しすると、選んだチャンネルのソロを切り替えます。</li><li>CONFIRMを押すと、選んだチャンネルが属する音源（FM・PSG・SCC）のミュートを切り替えます。</li></ul>
+<p>つまみをもう一度長押しすると通常操作へ戻ります。通常操作に戻ってからBACKを短押しすれば、再生を停止できます。</p>
+<figure id="p04"><img src="画像/015.jpg" alt="FM第4チャンネルの選択枠"><figcaption>図4　パート操作</figcaption></figure></section>
+<section id="bluetooth"><h2>Bluetooth接続（ESP32）</h2>
+<ol><li>スピーカーの電源を入れ、ペアリング待機状態にします。</li><li>本体のBACKを約2秒長押しして「Bluetooth settings」を開きます。</li><li>つまみを回して「Search Devices」を選び、CONFIRMを押します。検索結果からスピーカーを選び、もう一度CONFIRMを押します。</li><li>登録済みのスピーカーに切り替える場合は「Saved Devices」から選び、CONFIRMを押します。接続後に曲を選んで再生します。</li></ol>
+<p>BACKを短く押すと、検索や接続処理を中止したり、前のメニューに戻ったりできます。メニューを閉じるにはBACKを長押しします。「Disconnect」は接続解除です。「Clear All」で「Erase all saved」を確定すると、登録済みの機器情報を消去します。</p>
+<p>スピーカーが見つからない場合は、ほかの機器との接続を解除し、ペアリング待機状態に戻してから検索します。</p>
+<figure id="p05"><img src="画像/016.jpg" alt="Bluetooth設定メニュー">
+<img src="画像/016a.jpg" alt="Bluetooth機器検索中"><figcaption>図5　ESP32のBluetoothメニュー</figcaption></figure>
+<figure id="p06"><img src="画像/017.jpg" alt="登録済み機器一覧（識別子非表示）"><figcaption>図6　接続するスピーカーを選びます</figcaption></figure></section>
+</main></body></html>

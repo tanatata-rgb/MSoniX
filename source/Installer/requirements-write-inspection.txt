@@ -1,0 +1,17 @@
+bitstring==5.0.0
+cffi==2.1.1
+click==8.5.1
+colorama==0.4.6
+cryptography==51.0.1
+esptool==5.1.0
+intelhex==2.3.0
+markdown-it-py==4.3.0
+mdurl==0.1.2
+pycparser==3.12
+Pygments==2.21.0
+pyserial==3.5
+PyYAML==6.0.4
+reedsolo==1.7.0
+rich==15.0.0
+rich-click==1.9.9
+tibs==2.0.2

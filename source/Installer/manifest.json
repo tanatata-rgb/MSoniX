@@ -1,0 +1,123 @@
+{
+  "schema": 2,
+  "installer": "Rev.2.0",
+  "minimum_firmware": "Rev.8.1",
+  "targets": {
+    "RP2350": {
+      "Rev.8.1": {
+        "layout": "Waveshare RP2350-Zero 4 MiB ARM LittleFS 3 MiB",
+        "flash_bytes": 4194304,
+        "app_range": [
+          268435456,
+          269475840
+        ],
+        "fs_range": [
+          269475840,
+          272621568
+        ],
+        "application": {
+          "bytes": 288768,
+          "sha256": "026cdee761dd12a7320d61225789adc1cde9c4ab0ea694966b12fbcb8508a8ce"
+        },
+        "files": [
+          {
+            "path": "RP2350/MSoniX_RP2350_Rev8_1.uf2",
+            "role": "UF2",
+            "address": null,
+            "bytes": 578048,
+            "sha256": "1bdfd3e0b6df3be391f523d5dd2656d4e6e5801d9d7f72bd604e2fa89527869d"
+          }
+        ]
+      }
+    },
+    "ESP32": {
+      "Rev.8.1": {
+        "layout": "ESP32 4 MiB Huge APP",
+        "flash_bytes": 4194304,
+        "app_range": [
+          65536,
+          3211264
+        ],
+        "fs_range": [
+          3211264,
+          4128768
+        ],
+        "nvs_range": [
+          36864,
+          57344
+        ],
+        "application": {
+          "bytes": 1334192,
+          "sha256": "4e907393026fc292d2411d3022b0b7d680890c850670c985a19e12b733cabc6c"
+        },
+        "files": []
+      },
+      "Rev.8.2": {
+        "layout": "ESP32 4 MiB Huge APP",
+        "flash_bytes": 4194304,
+        "app_range": [
+          65536,
+          3211264
+        ],
+        "fs_range": [
+          3211264,
+          4128768
+        ],
+        "nvs_range": [
+          36864,
+          57344
+        ],
+        "application": {
+          "bytes": 1334512,
+          "sha256": "1894da674469c1799ddf6abfc4b98668258df6e5959ad1076ccfa165988a26e2"
+        },
+        "files": [
+          {
+            "path": "ESP32/MSoniX_ESP32_Rev8_2_Merged.bin",
+            "role": "Merged",
+            "address": 0,
+            "bytes": 4194304,
+            "sha256": "18c2007eb0391b9732758f53bd05409515dbe36a5fb79bddae5019af884b1927"
+          },
+          {
+            "path": "ESP32/MSoniX_ESP32_Rev8_2_Bootloader.bin",
+            "role": "Bootloader",
+            "address": 4096,
+            "bytes": 25184,
+            "sha256": "16d628fc8d0c15948cf1653d59da50f209a8252239a34855ecb7b1b47a2828ec"
+          },
+          {
+            "path": "ESP32/MSoniX_ESP32_Rev8_2_Partitions.bin",
+            "role": "Partitions",
+            "address": 32768,
+            "bytes": 3072,
+            "sha256": "aaae2888c5a6a348004b5b436f47abb25ae32e72d9003902955a998eda723edd"
+          },
+          {
+            "path": "ESP32/MSoniX_ESP32_Rev8_2_BootApp0.bin",
+            "role": "BootApp0",
+            "address": 57344,
+            "bytes": 8192,
+            "sha256": "f94c5d786a7a8fab06ac5d10e33bf37711a6697636dc037559ea19cc410a17f0"
+          },
+          {
+            "path": "ESP32/MSoniX_ESP32_Rev8_2_App.bin",
+            "role": "App",
+            "address": 65536,
+            "bytes": 1334512,
+            "sha256": "1894da674469c1799ddf6abfc4b98668258df6e5959ad1076ccfa165988a26e2"
+          }
+        ]
+      }
+    }
+  },
+  "recovery": {
+    "RP2350": {
+      "path": "RP2350/flash_nuke.uf2",
+      "role": "NUKE",
+      "address": null,
+      "bytes": 114688,
+      "sha256": "f3c3b6a62d2d7e944f336bc2ec73393f00adfbb56b6fa7440ba7ee3d5ad5b49d"
+    }
+  }
+}

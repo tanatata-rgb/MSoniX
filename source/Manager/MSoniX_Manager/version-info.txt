@@ -1,0 +1,10 @@
+VSVersionInfo(
+  ffi=FixedFileInfo(filevers=(8,1,0,0), prodvers=(8,1,0,0), mask=0x3f,
+                    flags=0, OS=0x40004, fileType=1, subtype=0, date=(0,0)),
+  kids=[StringFileInfo([StringTable('040904B0', [
+    StringStruct('FileDescription', 'MSoniX Manager'),
+    StringStruct('FileVersion', '8.1.0.0'),
+    StringStruct('ProductName', 'MSoniX Manager'),
+    StringStruct('ProductVersion', '8.1'),
+  ])]), VarFileInfo([VarStruct('Translation', [1033, 1200])])]
+)

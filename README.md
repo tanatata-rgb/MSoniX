@@ -1,49 +1,68 @@
 # MSoniX
 
-レトロパソコンやゲーム機の音源を小型マイコン上で再現する独立型音楽再生システムです。録音済みPCMではなく、VGM/VGZの演奏命令から音を生成します。
+MSoniXは、MSX音源の楽曲を小型マイコンで再生するプレーヤーを中心としたシステムです。FM音源（OPLL）、PSG音源、SCC音源の3種類全てをソフトウェアエミュレーションにて搭載し、マイコン内に保存した楽曲データを再生してI²S DACやBluetooth（A2DP）経由で出力します。OLED画面とロータリーエンコーダーやボタン類の操作パネルで独立して操作できるほか、接続したPCからも操作可能です。
 
-このスナップショットはRev.8系の開発途中版です。正式FIX前で、組み合わせごとの実機回帰試験が残っています。Rev.8の通信は旧世代と非互換です。
+## 再生デモンストレーション動画（協力 Harayokiさん）
 
-## 構成
+[![RP2350版の再生デモ](https://img.youtube.com/vi/HWjfaPbpX-E/hqdefault.jpg)](https://youtu.be/HWjfaPbpX-E)
 
-| 対象 | 開発スナップショット | 概要 |
-|---|---|---|
-| RP2350 | Rev.8.0a | I2S DAC、OLED、単体選曲・再生 |
-| ESP32 | Rev.8.0d | Bluetooth Classic A2DP、OLED、単体操作 |
-| Manager | Rev.8.0b | Windows / Python 3.13、楽曲管理・変換・転送・演奏可視化 |
+画像をクリックするとYouTubeで再生できます。
 
-対応音源：PSG、SCC/SCC+、OPLL。詳細は各ディレクトリのREADMEおよび docs/ を参照してください。現在の通信実装は [MSoniX_PROTOCOL.md](docs/MSoniX_PROTOCOL.md)、確認結果と残課題は [MSoniX_VERSIONS.md](docs/MSoniX_VERSIONS.md) を参照してください。Rev.8の構想・詳細設計案も docs/ に収録しています。
+演奏曲：「killing time」（Harayokiさん作曲）
 
-## 利用方法
+詳しくは[MSX音楽の参考サイト](#msx音楽の参考サイト)で紹介しています。
 
-各ファームウェアは対応するArduino開発環境と外部ライブラリを別途導入してビルドしてください。Managerは Python 3.13 を基準とし、Manager/MSoniX_Manager/requirements.txt の依存関係を導入して vgm_manager.py を実行します。対応するハードウェアと設定は各版の説明を参照してください。
+## 主な機能
 
-## 公開方針とライセンス
+- FM（OPLL）9ch、PSG 3ch、SCC 5ch、計17チャンネルの音源エミュレーション
+- MGS／VGM／VGZ形式の楽曲に対応
+- 楽曲を圧縮形式のVGZに変換して本体へ転送し、保存領域を有効活用
+- ループ解析機能による楽曲の再生時間・ループ設定の支援
+- チャンネル別・音源別のミュート、ソロ演奏
+- OLEDおよびPC画面での演奏状況のリアルタイム表示
+- リピート再生とフェードアウト
+- PCからの楽曲管理、転送、一時試聴、再生操作
 
-MSoniXは、レトロ音源の魅力を共有し、ものづくりの新しい可能性につなげることを目指しています。
+付属のWindows用アプリケーション「MSoniX Manager」は、楽曲の変換・管理から本体への転送、再生操作までを一元的に行うことができます。
 
-MSoniXの独自開発部分にはMITライセンス（LICENSE）が適用されます。個人・商用利用、改変、再配布、他作品への応用を歓迎します。再配布にあたっては適用される著作権表記とライセンス文を保持してください。派生作品などでMSoniXに由来することを紹介していただければ、作者として嬉しく思います（任意のお願いであり、追加のライセンス条件ではありません）。
+## 対応機種
 
-第三者由来のコード・ライブラリには各原ライセンスが適用されます。詳細は THIRD_PARTY_NOTICES.md および各ソースディレクトリの既存ライセンス文書を参照してください。
+下記の2種類のマイコンに対応します。特にESP32版はマイコン単体とBluetoothスピーカーだけで電子工作なしに試すことができます。[配線なしで最初の1曲を聴く](docs/BUILD_GUIDE.md#esp32-quick-start)
 
-## 外部ツール・楽曲データ
+| 機種         | 特徴                                                                                                             | 楽曲保存領域 |
+| ------------ | ---------------------------------------------------------------------------------------------------------------- | ------------:|
+| **ESP32版**  | Bluetooth A2DP対応スピーカーで手軽に始められます。                                                               | 約900KB      |
+| **RP2350版** | I²S接続のDACから、電源付きスピーカーやアンプのAUX／LINE INへ有線で出力します。音質と保存容量を重視した構成です。 | 約3MB        |
 
-MGSからの変換には、Mitsutaka Okazaki氏の [kss2vgm](https://github.com/digital-sound-antiques/kss2vgm)（-l 対応の0.1.4以降）を別途入手してください。既存のVGM/VGZを再生する場合には、この変換ツールは不要です。
+## 製作例
 
-MSoniX Managerは変換ツールを外部プロセスとして起動します。変換ツール本体・その内蔵ドライバー類・楽曲データは同梱しません。これらにはMSoniXのMITライセンスは適用されません。
+![ESP32版の製作例](docs/操作説明書/画像/018.jpg)
 
-**kss2vgm 0.1.4の公式配布バイナリは、依存するlibkssおよびkss-driversの権利関係により、商用利用および有償配布が認められていません。** MSoniX独自開発部分の商用利用を認める方針は、この外部ツールの制限を解除するものではありません。外部ツールの入手・利用・再配布は、使用する版の配布元の条件（[0.1.4 LICENSE.md](https://github.com/digital-sound-antiques/kss2vgm/blob/0.1.4/LICENSE.md)）に従ってください。
+ESP32版：Bluetoothスピーカーとブレッドボードによる製作例。
 
-変換元の楽曲や変換後の音楽データの利用・公開についても、原曲、データ制作者等の権利を尊重し、必要な許諾を確認してください。旧版READMEの内蔵楽曲に関する記述は過去の開発経緯です。
+![RP2350版の製作例](docs/操作説明書/画像/019.jpg)
 
-## 作者・謝辞
+RP2350版：PCM5102A DACを使用したユニバーサル基板実装例。
 
-**TANAENG**（Tanakatsu Engineering / Tanakatsu Eng. / タナエン）
+## はじめて使う方
 
-「技術を楽しみ、楽しさをつくり、ものづくりで人とつながる。」
+1. [製作ガイド](docs/BUILD_GUIDE.md)で機種を選び、部品と結線を確認します。
+2. Releasesに掲載する Windows x64 用の `MSoniX_Installer_Rev2_0_Package.zip` をフォルダーごと展開し、[Installerの操作説明書](docs/操作説明書/Installer_Rev2_0.html)に沿ってESP32はRev.8.2、RP2350はRev.8.1を導入します。
+3. [Managerの操作説明書](docs/操作説明書/Manager_Rev8_1.html)に沿って、USBで本体を接続し、手元のMGS／VGM／VGZを登録し、本体へ転送します。MGSの変換には別途 `-l` 対応のkss2vgmが必要です。[kss2vgm](https://github.com/digital-sound-antiques/kss2vgm)
+4. [本体の操作説明書](docs/操作説明書/Player.html)に沿って、OLEDの曲一覧から曲を選びます。
 
-Engineer、Engine、Entertainment、Encounter、縁を活動理念とします。
+## MSX音楽の参考サイト
 
-Copyright (c) 2026 Tanakatsu Engineering
+- **Harayokiさんのnote** — MSX音源を使った高品質なオリジナル楽曲を数多く発表されています。今回の再生デモでは「killing time」の使用を快諾いただき、さらにVGM化までしてくださいました。心より感謝します。 [Harayokiさんのnote記事](https://note.com/harayoki/n/n15bc30a0710e)
+- **MSXplay** は、Mitsutaka Okazaki氏（Digital Sound Antiques）が開発した、ブラウザーでMSXの音源（PSG・SCC・OPLL）を再現するプレーヤーです。手元のMGSを試聴でき、MMLエディターでは曲を編集して再生したり、自作曲をVGMに書き出したりできます。MSoniXで使用している音源エミュレーションライブラリや楽曲変換ツールの多くは、Okazaki氏の開発成果を利用させていただいています。 [MSXplay](https://msxplay.com/) · [MMLエディター](https://msxplay.com/editor.html)
+- **Gigamix Onlineの「MGSDRV：楽曲データ置き場まとめ」** は、MGSDRV向け楽曲の公開先を探すためのリンク集です。楽曲を動画や配布物で使う場合は、曲ごとに原曲・編曲・データの権利と利用条件を確認してください。 [MGSDRV：楽曲データ置き場まとめ](https://gigamix.hatenablog.com/entry/mgsdrv/music-resource)
 
-音源エミュレーションエンジンを公開されているMitsutaka Okazaki氏をはじめ、関連する技術・ライブラリ・音楽文化に携わる皆様に感謝します。
+## 技術資料
+
+- [VGM仕様](https://vgmrips.theclassicgamer.net/VGM_Specification)（SCC関連コマンドを含む）
+
+## 配布とクレジット
+
+- [初回リリースノート](RELEASE_NOTES.md)
+- [使用ライブラリ・謝辞](ACKNOWLEDGEMENTS.md)
+- [第三者コンポーネントのライセンス](THIRD_PARTY_NOTICES.md)

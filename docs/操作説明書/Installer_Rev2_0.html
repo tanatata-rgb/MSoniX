@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>MSoniX Installer Rev.2.0 操作説明書</title><link rel="stylesheet" href="manual.css">
+<body><header><h1>MSoniX Installer Rev.2.0 操作説明書</h1><p>公開準備用原稿　Windows x64</p><p>RP2350版とESP32版の初回導入、ファームウェア更新、楽曲領域の初期化、復旧を行います。初回導入の対象はESP32 Rev.8.2、RP2350 Rev.8.1です。ESP32は配布パッケージが照合できる正規Rev.8.1からRev.8.2へ更新できます。</p></header>
+<nav aria-label="目次"><ul><li><a href="#prepare">準備と機器選択</a></li><li><a href="#actions">操作の選び方</a></li><li><a href="#boot">手動切り替え</a></li><li><a href="#finish">完了とManagerへの移行</a></li><li><a href="#help">困ったとき</a></li></ul></nav>
+<main><section id="prepare"><h2>準備と機器選択</h2><ol>
+<li>配布ZIPをフォルダーごと展開し、<code>MSoniX_Installer_Rev2_0.exe</code> を開きます。<code>manifest.json</code>、<code>Firmware</code>、<code>Manager</code> はEXEと同じ階層に置きます。</li>
+<li>Managerやシリアルモニターを閉じ、本体をデータ通信対応USBケーブルで接続します。機器に応じてUSBシリアルドライバーが必要です。RP2350のPICOBOOTにはWinUSBを使用します。</li>
+<li>「対象機種」と「ファームウェア」を選びます。「再検出」を押し、通常起動中なら本体のCOMポートを選びます。通常起動時は「起動ファーム確認」で応答を確認できます。</li>
+</ol><p>PCへのArduino IDE・Pythonのインストールは不要です。</p>
+<figure id="i01"><img src="画像/004.png" alt="Installerの対象機種、ファームウェア、接続先、4つの操作ボタン"><figcaption>図1　Installer Rev.2.0のメイン画面（ESP32 Rev.8.2を選択）</figcaption></figure></section>
+<section id="actions"><h2>操作の選び方</h2>
+<table><thead><tr><th>画面のボタン</th><th>用途とデータへの影響</th></tr></thead><tbody>
+<tr><td>初回書き込み</td><td>空のFlashに導入します。RP2350はBOOTSELドライブから、ESP32は書き込みモードのCOMポートからも開始できます。</td></tr>
+<tr><td>ファーム更新</td><td>対応する起動ファームとFlash構成を確認してアプリ領域だけを更新します。楽曲と設定を保持します。同一版の再書き込みにも使えます。</td></tr>
+<tr><td>FSフォーマット</td><td>楽曲領域を初期化します。両機種の楽曲が消え、RP2350では保存済み音量も消えます。ESP32の音量・Bluetooth登録はNVSに保持されます。</td></tr>
+<tr><td>全消去して再インストール</td><td>Flash全域を消去して再導入します。楽曲、音量などの設定とESP32のBluetooth登録が消えます。</td></tr>
+</tbody></table>
+<p class="caution">FSフォーマットと全消去の前に、必要な楽曲や設定を控えてください。対象機器と消去範囲を確認し、画面に表示された接続先名を入力して確定します。書き込みや消去の途中ではUSBケーブルを抜かないでください。</p>
+<figure id="i02"><img src="画像/005a.png" alt="ESP32 Rev.8.2のFSフォーマット確認。楽曲領域を消去し、ファームウェア・音量・Bluetooth設定を保持"><figcaption>図2a　FSフォーマットの実行確認</figcaption></figure>
+<figure id="i02-reinstall"><img src="画像/005b.png" alt="ESP32 Rev.8.2の全消去・再インストール確認。Flash全域を消去し、楽曲・音量・Bluetooth設定を削除"><figcaption>図2b　全消去して再インストールの実行確認</figcaption></figure></section>
+<section id="boot"><h2>手動切り替えを案内された場合</h2>
+<ul><li><strong>RP2350</strong>　BOOTを押したままRESETを押して離し、最後にBOOTを離します。RESETがない場合はBOOTを押したまま同じUSBポートに接続し直します。初回書き込みや全消去で、すでにBOOTSELの場合は検出されたドライブを選びます。</li><li><strong>ESP32</strong>　BOOTを押したままEN（RESET）を押して離し、最後にBOOTを離します。</li></ul>
+<p>切り替えの途中で基板やUSBポートを交換しないでください。Installerが再検出できない場合は、操作を中断して対象機器とUSB接続を確認します。</p>
+<figure id="i03"><img src="画像/006.png" alt="ESP32の自動BOOTに失敗したときの手動BOOT案内。BOOTを押したままEN（RESET）を押して離し、最後にBOOTを離す"><figcaption>図3　ESP32の手動BOOT案内</figcaption></figure></section>
+<section id="finish"><h2>完了とManagerへの移行</h2>
+<p>処理と起動確認が正常に完了すると「Installerを終了してManagerを起動します！」と表示されます。Managerの画面が開いたことを確認してからInstallerが閉じます。以降の操作は <a href="Manager_Rev8_1.html">Managerの説明書</a> を参照してください。</p>
+<p>処理やManager起動に失敗した場合は、Installerに結果と案内が残ります。配布ZIPをフォルダーごと展開したか確認し、必要に応じて <code>Manager/MSoniX_Manager_Rev8_1.exe</code> を開いてください。別の本体へ書き込む場合は、Managerを閉じてからInstallerを開き直します。</p>
+</section>
+<section id="help"><h2>困ったとき</h2>
+<ul><li><strong>配布ファイルを確認できない</strong>　配布ZIPを改めて展開し、ファームウェアとmanifestの組み合わせを確認します。</li><li><strong>RP2350のBOOTSELドライブは見えるが処理できない</strong>　PICOBOOT側にWinUSBが割り当てられているか確認します。</li><li><strong>書き込み後の起動が未確認</strong>　本体を通常起動に戻して接続し直し、「起動ファーム確認」で状態を確認します。</li><li><strong>エラーの情報を控えたい</strong>　表示内容と <code>%LOCALAPPDATA%\MSoniX Installer\installer.log</code> を確認します。</li></ul></section>
+</main><footer><p><a href="Player.html">インストール後の本体操作</a></p></footer></body></html>
