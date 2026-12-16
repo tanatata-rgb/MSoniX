@@ -4,7 +4,7 @@
 
 - ESP32版は、操作パネルを付けず、対応ESP32開発ボードとBluetooth A2DP対応スピーカーのみで試せます。導入、機器登録、楽曲転送・再生はWindows PCから操作できます。 [配線なしで試す](docs/BUILD_GUIDE.md#esp32-quick-start)
 - 操作パネルを接続したプレーヤーでは、OLED画面とロータリーエンコーダーとボタンで、独立して曲選択、再生などの各種操作ができます。
-- ManagerはUSB経由の楽曲転送、一時再生と正式登録、楽曲管理、再生と音量の操作に対応します。MGS形式の楽曲を楽しむには、別途[kss2vgm](https://github.com/digital-sound-antiques/kss2vgm)（無料）が必要です。入手先と設定方法は[Managerの操作説明書](docs/操作説明書/Manager_Rev8_1.html)で紹介します。
+- ManagerはUSB経由の楽曲転送、一時再生と正式登録、楽曲管理、再生と音量の操作に対応します。MGS形式の楽曲を楽しむには、別途[kss2vgm](https://github.com/digital-sound-antiques/kss2vgm)（無料）が必要です。入手先と設定方法は[Managerの操作説明書](https://tanatata-rgb.github.io/MSoniX/%E6%93%8D%E4%BD%9C%E8%AA%AC%E6%98%8E%E6%9B%B8/Manager_Rev8_1.html)で紹介します。
 - Installerは両機種の初回導入、対応版の更新、FSフォーマット、全消去・再インストールに対応します。正常完了を確認すると同梱のManagerが開きます。
 
 ## ダウンロード
